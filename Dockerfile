@@ -11,6 +11,9 @@ RUN apt-get update -y && apt-get install -y iputils-ping \
 
 RUN apt-get install -y libusb-1.0-0-dev libusb-1.0-0 && rm -rf /var/lib/apt/lists/*1~RUN apt-get update && apt-get install -y libusb-1.0-0-dev libusb-1.0-0 && rm -rf /var/lib/apt/lists/*
 
+# Install rsync for bookbinding agent to make local copies of hk files
+RUN apt-get update -y && apt-get install -y rsync
+
 # Copy in and install requirements
 COPY requirements.txt /app/pcs/requirements.txt
 WORKDIR /app/pcs/

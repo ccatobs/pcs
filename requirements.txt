@@ -28,6 +28,7 @@ libusb
 h5py
 so3g
 spt3g
+hdf5plugin
 
 # Docs
 # see docs/requirements.txt

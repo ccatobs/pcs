@@ -1,4 +1,5 @@
 import h5py
+import hdf5plugin
 import json
 import numpy as np
 import os
@@ -53,6 +54,19 @@ def read_and_join_g3_frames_from_directory(dirname, return_filenames=False):
     else:
         return frames
 
+def read_and_yield_g3_frames_from_directory(dirname, return_filenames=False):
+    """
+    Extracts frames from all g3 files in a directory and yields a list of frames for each g3 file.
+    File names are sorted lexographically before frame extraction.
+    """
+    files = sorted(glob.glob(os.path.join(dirname, '*.g3')))
+    for f in files:
+        frames = read_g3_frames_from_file(f)
+        if return_filenames:
+            yield frames, f
+        else:
+            yield frames
+
 # ------------------------------------------------------------------------------------------------------
 
 class BookbinderAgent:
@@ -73,7 +87,8 @@ class BookbinderAgent:
         self.det_date = None
         self.sess_id = None
         self.obs_end_time = None
-        self.compression = 'gzip'
+        #self.compression = 'gzip'
+        self.compression = hdf5plugin.Bitshuffle(nelems=0, cname='lz4')
         self.compression_opts = None
         self.to_bind = 'all'
         self.boards_to_include = 'all'
@@ -209,49 +224,58 @@ class BookbinderAgent:
                 bd = os.path.split(bd_dir)[-1]
                 # /timestream/{bd}
                 bd_group = h5f.create_group(f'/timestream/{bd}', track_order=True)
-                frames, det_files = read_and_join_g3_frames_from_directory(bd_dir, return_filenames=True)
-                num_frames = len(frames)
-                bd_group.attrs['det_files'] = json.dumps(det_files)
-                bd_group.attrs['num_frames'] = num_frames
                 # /timestream/{bd}/frames
                 frames_group = h5f.create_group(f'/timestream/{bd}/frames', track_order=True)
                 #
-                for i,frame in enumerate(frames):
-                    frame_type = str(frame.type)
-                    # /timestream/{bd}/frames/{i}
-                    frame_i = frames_group.create_group(f'/timestream/{bd}/frames/{i}', track_order=True)
-                    frame_i.attrs['frame_type'] = frame_type
+                #frames, det_files = read_and_join_g3_frames_from_directory(bd_dir, return_filenames=True)
+                iframe = 0
+                all_det_files = []
+                tot_num_frames = 0
+                for frames, det_file in read_and_yield_g3_frames_from_directory(bd_dir, return_filenames=True):
+                    num_frames = len(frames)
+                    all_det_files.append(det_file)
+                    tot_num_frames += num_frames
+                    bd_group.attrs['det_files'] = json.dumps(all_det_files)
+                    bd_group.attrs['num_frames'] = tot_num_frames
                     #
-                    for k in frame.keys():
-                        obj = frame[k]
-                        obj_type = type(obj)
-                        if obj_type in [int, float, str]:
-                            frame_i.attrs[k] = obj
-                        elif obj_type == spt3g.core.G3Time:
-                            frame_i.attrs[k] = obj.time
-                        elif obj_type == spt3g.core.G3VectorInt:
-                            frame_i.create_dataset(k, data=np.array(obj), dtype=np.int32, track_order=True)
-                        elif obj_type == so3g.G3SuperTimestream:
-                            # data group
-                            frames_group_data = frames_group.create_group(f'/timestream/{bd}/frames/{i}/data', \
+                    for _i,frame in enumerate(frames):
+                        i = iframe + _i
+                        frame_type = str(frame.type)
+                        # /timestream/{bd}/frames/{i}
+                        frame_i = frames_group.create_group(f'/timestream/{bd}/frames/{i}', track_order=True)
+                        frame_i.attrs['frame_type'] = frame_type
+                        #
+                        for k in frame.keys():
+                            obj = frame[k]
+                            obj_type = type(obj)
+                            if obj_type in [int, float, str]:
+                                frame_i.attrs[k] = obj
+                            elif obj_type == spt3g.core.G3Time:
+                                frame_i.attrs[k] = obj.time
+                            elif obj_type == spt3g.core.G3VectorInt:
+                                frame_i.create_dataset(k, data=np.array(obj), dtype=np.int32, track_order=True)
+                            elif obj_type == so3g.G3SuperTimestream:
+                                # data group
+                                frames_group_data = frames_group.create_group(f'/timestream/{bd}/frames/{i}/data', \
                                                                               track_order=True)
-                            # times
-                            frames_group_data.create_dataset('times', data=obj.times, track_order=True)
-                            # names
-                            frames_group_data.create_dataset('names', data=obj.names, dtype=h5py.string_dtype(), \
+                                # times
+                                frames_group_data.create_dataset('times', data=obj.times, track_order=True)
+                                # names
+                                frames_group_data.create_dataset('names', data=obj.names, dtype=h5py.string_dtype(), \
                                                             track_order=True)
-                            # data
-                            kwa = {
-                                'name': 'data',
-                                'data': obj.data,
-                                'compression': self.compression,
-                                'track_order': True
-                            }
-                            if self.compression and self.compression_opts is not None:
-                                kwa['compression_opts'] = self.compression_opts
-                            #frames_group_data.create_dataset('data', data=obj.data, compression='szip', track_order=True)
-                            frames_group_data.create_dataset(**kwa)
+                                # data
+                                kwa = {
+                                    'name': 'data',
+                                    'data': obj.data,
+                                    'compression': self.compression,
+                                    'track_order': True
+                                }
+                                if self.compression and self.compression_opts is not None:
+                                    kwa['compression_opts'] = self.compression_opts
+                                #frames_group_data.create_dataset('data', data=obj.data, compression='szip', track_order=True)
+                                frames_group_data.create_dataset(**kwa)
                             #
+                    iframe += num_frames
     
     def bind_config_data(self, file_mode, t0=None, t1=None):
         #

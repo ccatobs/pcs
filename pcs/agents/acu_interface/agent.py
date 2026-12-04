@@ -137,8 +137,21 @@ AZ_SCAN_START_AFTER_MOVE = 0.0
 # The Go TCS runs one command at a time and notices a finished one only at its
 # 1 Hz status tick, so a command sent just after the previous one ends can still
 # find it running. With the 500 ms queue wait, attempts start about 1.25 s apart.
+# A /path start refused as too soon shares these attempts and is retried at once.
 TCS_BUSY_RETRY_MAX = 5  # attempts, the first included
 TCS_BUSY_RETRY_DELAY_SEC = 0.75
+
+#: Spare lead (s) over the dispatch buffer when a waiting path is POSTed, for the
+#: status read after the wait and the wake-up's delay, so neither re-floors the start.
+PATH_POST_MARGIN_SEC = 1.0
+#: How long before its start a typed scan's path is POSTed: the Go TCS puts the ACU
+#: in ProgramTrack as soon as it accepts a path (pathCmd.Start at TCS 4c52e82). Its
+#: own azimuth scan waits at the start inside its command (moveThenStartPattern); the
+#: runner's wait leaves the Go TCS idle, so another client can command the ACU, and
+#: the runner checks that the dish still holds the scan start before it sends the path.
+PATH_POST_LEAD_SEC = SCAN_DISPATCH_BUFFER_SEC + PATH_POST_MARGIN_SEC
+#: Longest single sleep while a path waits, so a stop is seen within it.
+PATH_POST_WAIT_POLL_SEC = 1.0
 
 #: The typed scan ops that run as abortable Processes holding azel_lock. The
 #: standalone ``abort`` task stops each so a running scan releases the lock (its
@@ -1325,6 +1338,49 @@ class ACUAgent:
             return False, 'axes not stopped'
         return True, 'arrived'
 
+    def _holds_scan_start(self, status, enc_az, enc_el):
+        """Return ``(holds, reason)``: whether a ``get_status()`` dict shows the dish
+        still holding the slew target ``(enc_az, enc_el)``, and if not, why.
+
+        Both axes in Preset (a Go TCS ``/reset`` leaves them in Stop with the dish in
+        place), and each current position within :data:`POINTING_CORRECTION_MAX_DEG`
+        plus :data:`SLEW_ARRIVAL_TOL_DEG` of the target, the most
+        :meth:`_preset_arrived` allowed at arrival. Speeds and the commanded positions
+        are not read: one read must not refuse a scan over a speed.
+        """
+        for axis in ('Azimuth', 'Elevation'):
+            mode = status.get(f'{axis}Mode')
+            if not mode_is_preset(mode):
+                return False, f'{axis.lower()} mode is {mode!r}, not Preset'
+        tol = POINTING_CORRECTION_MAX_DEG + SLEW_ARRIVAL_TOL_DEG
+        for axis, target in (('Azimuth', enc_az), ('Elevation', enc_el)):
+            current = status.get(f'{axis}CurrentPosition')
+            if current is None:
+                return False, f'{axis.lower()} current position missing'
+            if abs(current - target) > tol:
+                return False, (f'{axis.lower()} current {current:.4f} is over {tol:.2f} deg '
+                               f'from the target {target:.4f}')
+        return True, 'at the scan start'
+
+    @inlineCallbacks
+    def _scan_start_refusal(self, session, tcs, job, enc_az, enc_el):
+        """Read the dish once for a path that waited: return ``None`` if it holds the
+        scan start (:meth:`_holds_scan_start`) or a stop has come (the POST loop
+        reports it), else log why and return the task's ``(False, message)``, with no
+        /abort, since nothing of the scan is at the Go TCS yet.
+        """
+        try:
+            status = yield threads.deferToThread(tcs.get_status)
+        except (Exception, SystemExit) as e:
+            holds, reason = False, f'status read failed ({e})'
+        else:
+            holds, reason = self._holds_scan_start(status, enc_az, enc_el)
+        if holds or session.status == 'stopping':
+            return None
+        self.log.error('{job}: scan not launched after the wait at the scan start ({reason})',
+                       job=job, reason=reason)
+        return False, f'{job}: scan not launched after the wait at the scan start ({reason}); redispatch.'
+
     @ocs_agent.param('scan_params', type=dict)
     @ocs_agent.param('scheduled_t0_unix', type=float, default=None)
     @inlineCallbacks
@@ -1346,9 +1402,17 @@ class ACUAgent:
         ``module`` (the key as sent, None without it), the
         ``timestamp`` of the last change, and ``phase``: ``building``; ``slewing``
         (adds ``encoder_az``, ``encoder_el``, ``start_time``, ``n_points``);
-        ``holding`` (``/path`` accepted, ``start_time`` re-floored; the dish waits
-        at the scan start until then, the readout-tuning window that
-        ``scheduled_t0_unix`` sets); ``scanning``. A failure leaves the last phase.
+        ``waiting`` (the dish at the scan start, the path not yet sent); ``holding``
+        (``/path`` accepted, ``start_time`` re-floored; the ACU in ProgramTrack,
+        the first sample still ahead); ``scanning``. A failure leaves the last phase.
+
+        A scan waits whenever its start is more than ``PATH_POST_LEAD_SEC`` away
+        once the dish is at the scan start, whether ``scheduled_t0_unix`` or the
+        planner set that start. Nothing has been sent: the Go TCS runs no command
+        for the scan, so its ``/abort`` finds nothing to abort; stop this Process
+        or run the ``abort`` task instead. When the wait ends the runner sends the
+        path only if both axes are still in Preset at the scan start, and the Go
+        TCS can still refuse it.
 
         Parameters:
             scan_params (dict): Constant-elevation scan specification in one
@@ -1381,7 +1445,7 @@ class ACUAgent:
             scheduled_t0_unix (float): Scheduled scan start in Unix seconds, or
                 None to start as soon as the dispatch buffer allows. In the
                 field form the planner searches forward from
-                ``max(scheduled_t0_unix, now + 10 s)`` for the elevation
+                ``max(scheduled_t0_unix, now + SCAN_DISPATCH_BUFFER_SEC)`` for the elevation
                 crossing, or with ``lsa_window`` for the window's start; the
                 window form posts that floored time as its start, moved later
                 only by the post-slew re-floor.
@@ -1398,8 +1462,8 @@ class ACUAgent:
         One implementation for ``constant_el_scan`` / ``source_scan`` /
         ``pong_scan`` / ``daisy_scan`` instead of four copies: dispatch-buffer
         floor, position-unknown refusal, off-reactor trajectory build, sun-safe
-        slew, slew-arrival gate, post-slew re-floor, busy-retried POST, completion-
-        latch / abort loop.
+        slew, slew-arrival gate, wait for a later start and dish check, post-slew
+        re-floor, POST retried when busy or too soon, completion-latch / abort loop.
 
         ``params`` must carry ``scan_params`` (dict) and ``scheduled_t0_unix``
         (float or None). ``build_fn`` is one of the ocs-free ``build_*_payload``
@@ -1559,27 +1623,50 @@ class ACUAgent:
                         f'(target az={enc_az:.3f}, el={enc_el:.3f}; last unmet: {reason}; '
                         f'last reading {readings}); {outcome}.')
 
+            # Wait at the scan start until PATH_POST_LEAD_SEC before the path's start (see
+            # there), then check the dish; a stop ends the wait and the loop below acts on it.
+            post_at = payload['start_time'] - PATH_POST_LEAD_SEC
+            wait_sec = post_at - time.time()
+            waited = wait_sec > 0
+            if waited:
+                self._publish_phase(session, phase_data, 'waiting')
+                self.log.info(f'{job}: waiting at the scan start; the path goes out in '
+                              f'{wait_sec:.1f} s, {PATH_POST_LEAD_SEC:.1f} s before its start')
+                while session.status != 'stopping':
+                    remaining = post_at - time.time()
+                    if remaining <= 0:
+                        break
+                    yield dsleep(min(remaining, PATH_POST_WAIT_POLL_SEC))
+                if session.status != 'stopping':
+                    refusal = yield self._scan_start_refusal(session, tcs, job, enc_az, enc_el)
+                    if refusal is not None:
+                        return refusal
+
             # Each attempt re-floors start_time (see SCAN_DISPATCH_BUFFER_SEC), as
-            # waiting eats lead.
+            # the slew, a retry or a late wake-up eats lead.
             original_start = payload["start_time"]
             scan_msg = None
+            # Longest time (s) from a too-soon attempt's clock read to its refusal; each
+            # retry floors past it.
+            transit_allowance = 0.0
             for attempt in range(1, TCS_BUSY_RETRY_MAX + 1):
-                # An abort can land during the slew gate's last read or a retry wait;
+                # An abort can land during the slew gate's last read, the wait, its dish check or a retry wait;
                 # a POST then would race the completion loop's /abort at the ACU.
                 if session.status == 'stopping':
                     self.log.info(f'{job}: abort requested before /path POST, sending /abort')
                     sent, note = yield threads.deferToThread(self._safe_abort, tcs)
                     return self._stop_outcome(job, sent, note, ' before /path POST')
 
-                payload = refloor_payload_start_time(payload, time.time())
+                floored_at = time.time()
+                payload = refloor_payload_start_time(payload, floored_at + transit_allowance)
                 drift = refloor_drift_seconds(original_start, payload)
                 if drift > MAX_REFLOOR_DRIFT_SEC:
                     # The baked track would lag the sky (see MAX_REFLOOR_DRIFT_SEC).
                     return False, (
-                        f'{job}: post-slew re-floor advanced start_time by '
-                        f'{drift:.1f} s (> {MAX_REFLOOR_DRIFT_SEC:.0f} s); the slew '
-                        f'consumed the scan lead and the trajectory geometry is '
-                        f'stale. Refusing to POST; redispatch.')
+                        f'{job}: re-floor advanced start_time by {drift:.1f} s '
+                        f'(> {MAX_REFLOOR_DRIFT_SEC:.0f} s) after the build, the slew and '
+                        f'any /path retries; the trajectory geometry is stale. Refusing '
+                        f'to POST; redispatch.')
 
                 self.log.info(
                     f'{job}: posting trajectory to /path '
@@ -1608,6 +1695,13 @@ class ACUAgent:
                 if scan_code is None:
                     if attempt < TCS_BUSY_RETRY_MAX:
                         yield dsleep(TCS_BUSY_RETRY_DELAY_SEC)
+                        if waited and session.status != 'stopping':
+                            # After the wait a busy Go TCS runs another command, which
+                            # can move the dish.
+                            refusal = yield self._scan_start_refusal(
+                                session, tcs, job, enc_az, enc_el)
+                            if refusal is not None:
+                                return refusal
                     continue
                 if scan_code >= 500:
                     # The OCS API failed, so the path may have reached the TCS.
@@ -1619,15 +1713,22 @@ class ACUAgent:
                         f'{job}: /path POST failed at the OCS API '
                         f'({tcs_response_reason(scan_msg)}); the Go TCS may have '
                         f'queued the path, so /abort was sent{outcome}; redispatch.')
+                if TCS_START_TOO_SOON_MESSAGE in tcs_response_reason(scan_msg):
+                    # The Go TCS refuses before it queues anything (commandHandler at
+                    # TCS 4c52e82), so no /abort; the retry floors past this transit.
+                    took = time.time() - floored_at
+                    transit_allowance = max(transit_allowance, took)
+                    self.log.warn(
+                        f'{job}: /path start refused as too soon, {took:.2f} s from its '
+                        f'clock read to the refusal (attempt {attempt}/{TCS_BUSY_RETRY_MAX})')
+                    continue
                 return False, (
                     f'{job}: /path POST refused '
                     f'({tcs_response_reason(scan_msg)}); scan not launched.')
             else:
-                # Every attempt was refused as busy.
                 return False, (
-                    f'{job}: Go TCS stayed busy for {TCS_BUSY_RETRY_MAX} /path '
-                    f'attempts ({tcs_response_reason(scan_msg)}); '
-                    f'scan not launched.')
+                    f'{job}: /path not accepted in {TCS_BUSY_RETRY_MAX} attempts '
+                    f'(last refusal: {tcs_response_reason(scan_msg)}); scan not launched.')
 
             self._publish_phase(session, phase_data, 'holding', start_time=payload['start_time'])
 

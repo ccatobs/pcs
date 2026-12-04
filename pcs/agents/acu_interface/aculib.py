@@ -14,10 +14,16 @@ cache = None
 #: scan's azel_lock. The read budget is generous so a slow TCS is not cut off.
 TCS_HTTP_TIMEOUT = (5, 30)  # (connect, read) seconds
 
-#: The Go TCS refuses a program-track start under 9.8 s out
-#: (checkProgramTrackStartTime at TCS b7bbbf9, its pad on the ACU Extension
-#: ICD's 5 s minimum); 10 s clears it.
-SCAN_DISPATCH_BUFFER_SEC: float = 10.0
+#: The Go TCS refuses a program-track start under 9.8 s out by its own clock, once
+#: it has decoded the whole request (checkProgramTrackStartTime at TCS 4c52e82, its
+#: pad on the ACU Extension ICD's 5 s minimum). The 2.2 s over that covers the
+#: request's transit to that check, which grows with the path's points, and any
+#: offset between this host's clock and the Go TCS's.
+SCAN_DISPATCH_BUFFER_SEC: float = 12.0
+
+#: Longest list or tuple a log line prints whole; a longer one, such as a path's
+#: points, is given as its length.
+LOG_LIST_MAX_ITEMS = 8
 
 
 def load_config(filename=None, update_cache=True):
@@ -69,6 +75,22 @@ def get_datagram(raw_data, decoded_data,
         decoded_data.append((now, d))
         offset += fmt_len
     return decoded_data
+
+
+def describe_body(value):
+    '''Describe a request or reply body for a log line: a dict as key=value pairs
+    in parentheses, a list or tuple of more than LOG_LIST_MAX_ITEMS items as its
+    length, anything else as its text with braces made parentheses, since the
+    agent's logger reads a message as a format string.
+    '''
+    if isinstance(value, dict):
+        return '(' + ', '.join(f'{describe_body(k)}={describe_body(v)}'
+                               for k, v in value.items()) + ')'
+    if isinstance(value, (list, tuple)):
+        if len(value) > LOG_LIST_MAX_ITEMS:
+            return f'<{len(value)} items>'
+        return '[' + ', '.join(describe_body(v) for v in value) + ']'
+    return str(value).replace('{', '(').replace('}', ')')
 
 
 class observatory_control_system:
@@ -131,7 +153,7 @@ class observatory_control_system:
         if not data:
             self.log.info(f"sending {self.url}{cmd}")
         else:
-            self.log.info(f"sending {data} to {self.url}{cmd}")
+            self.log.info(f"sending {describe_body(data)} to {self.url}{cmd}")
 
         try:
             response = self.session.post(
@@ -141,16 +163,16 @@ class observatory_control_system:
             self.log.debug(f"response code: {response.status_code}")
         except requests.exceptions.RequestException as e:
             raise SystemExit(e)
-        self.log.debug(f"{response.text}")
+        self.log.debug(describe_body(response.text))
         if response.status_code == 503:
             try:
-                self.log.warning(response.json().get("message", ""))
+                self.log.warn(describe_body(response.json().get("message", "")))
             except Exception:
                 pass
             return {}
         try:
             if response.json().get("status", "") == "error":
-                self.log.error(response.json().get("message", ""))
+                self.log.error(describe_body(response.json().get("message", "")))
         except Exception:
             pass
 
@@ -183,7 +205,7 @@ class observatory_control_system:
         if not hasattr(r, "content"):
             raise RuntimeError(f"{cmd}: HTTP 503, no answer from the TCS")
         response = json.loads(r.content.decode())
-        self.log.info(response)
+        self.log.info(describe_body(response))
         return response
 
     # def stop(self):
@@ -216,9 +238,9 @@ class observatory_control_system:
         # HTTP 500 body is plain text, not JSON: log either without raising.
         if hasattr(response, "json"):
             try:
-                self.log.info(response.json())
+                self.log.info(describe_body(response.json()))
             except ValueError:
-                self.log.info(response.text)
+                self.log.info(describe_body(response.text))
         return response
 
     def azimuth_scan(self, start_time: float, elevation: float,
@@ -252,7 +274,6 @@ class observatory_control_system:
 
     def scan_pattern(self, data):
         cmd = f"{self.url_prefix}/path"
-        self.log.info(data)
         response = self.post(cmd, data)
         return response
 
@@ -267,8 +288,8 @@ class observatory_control_system:
                 # Append the row to the master list
                 points.append(row)
         # Now data_rows contains each row of the file as a list
-        # The fraction of a second is kept: a start truncated to the second can
-        # be under 9.8 s out.
+        # The fraction of a second is kept: truncating it would give away up to 1 s
+        # of the lead the request's transit needs (SCAN_DISPATCH_BUFFER_SEC).
         data = {
                 "start_time": time.time() + SCAN_DISPATCH_BUFFER_SEC,
                 "coordsys": "Horizon",

@@ -25,6 +25,7 @@ import types
 from contextlib import contextmanager
 
 import pytest
+import requests
 
 _AGENT = None
 _IMPORT_ERR = None
@@ -1003,6 +1004,215 @@ def test_path_post_400_fails_immediately_without_retry(sync_reactor):
 
 
 # ---------------------------------------------------------------------------
+# /path start refused as too soon. The Go TCS refuses before it queues anything
+# (commandHandler at TCS 4c52e82), so the runner sends the path again at once, with
+# no /abort, within the busy retry's attempts, each retry floored past the longest
+# transit a refusal took.
+# ---------------------------------------------------------------------------
+
+
+#: Go's refusal of a start under its minimum lead (checkProgramTrackStartTime at
+#: TCS 4c52e82), as the OCS API relays it: HTTP 200 with Go's message.
+TOO_SOON = _Resp(200, body={"status": "error",
+                            "message": "program track starts too soon (< 10 seconds from now)"})
+
+#: aculib's answer to an HTTP 503: the Go TCS is busy.
+BUSY = {}
+
+#: Seconds from a POST's clock read to its refusal: the request's way to the Go
+#: TCS's check.
+TRANSIT_SEC = 0.4
+
+
+class _PathRefusalsTCS(_FakeTCS):
+    """Answers each /path POST with the next reply in ``refusals``, then accepts.
+    With ``clock``, a ``TOO_SOON`` comes ``transit`` s after its POST (a list: one per
+    ``TOO_SOON``, in order) and ``post_clock`` keeps the clock at each POST;
+    ``on_refusal`` runs after each refusal."""
+
+    def __init__(self, refusals, clock=None, transit=TRANSIT_SEC, on_refusal=None, **kwargs):
+        super().__init__(**kwargs)
+        self.refusals = list(refusals)
+        self.clock = clock
+        self.transit = transit
+        self.on_refusal = on_refusal
+        self.post_clock = []
+
+    def scan_pattern(self, payload):
+        if self.clock is not None:
+            self.post_clock.append(self.clock[0])
+        if not self.refusals:
+            return super().scan_pattern(payload)
+        self.calls.append(("scan_pattern", dict(payload)))
+        refusal = self.refusals.pop(0)
+        if refusal is TOO_SOON and self.clock is not None:
+            self.clock[0] += self.transit.pop(0) if isinstance(self.transit, list) else self.transit
+        if self.on_refusal:
+            self.on_refusal()
+        return refusal
+
+
+def test_path_post_retries_a_too_soon_start_past_the_transit_it_took(clock):
+    """A start refused as too soon is sent again at once, with no /abort, floored past
+    the transit the refusal took: the retry's start is its clock read plus that
+    transit plus the dispatch buffer, and one warning names the job and the transit."""
+    tcs = _PathRefusalsTCS([TOO_SOON], clock=clock)
+    agent = _make_agent(tcs)
+    agent.log = _WarnLog()
+
+    ok, msg = _dispatch(tcs, agent=agent, job="constant_el_scan")
+
+    assert ok is True, msg
+    first, second = [c[1]["start_time"] for c in tcs.calls if c[0] == "scan_pattern"]
+    assert first - tcs.post_clock[0] == pytest.approx(_AGENT.SCAN_DISPATCH_BUFFER_SEC)
+    assert tcs.post_clock[1] - tcs.post_clock[0] == pytest.approx(TRANSIT_SEC)  # no sleep
+    assert second - tcs.post_clock[1] == pytest.approx(
+        TRANSIT_SEC + _AGENT.SCAN_DISPATCH_BUFFER_SEC)
+    assert ("abort",) not in tcs.calls
+    too_soon = [w for w in agent.log.warnings if "too soon" in w]
+    assert len(too_soon) == 1 and too_soon[0].startswith("constant_el_scan: "), too_soon
+    assert f"{TRANSIT_SEC:.2f} s" in too_soon[0], too_soon
+
+
+def test_path_post_fails_after_max_attempts_all_refused_as_too_soon(sync_reactor):
+    """A start refused as too soon on every attempt fails after TCS_BUSY_RETRY_MAX
+    POSTs, naming the refusal, with no /abort, since the Go TCS queued nothing."""
+    tcs = _PathRefusalsTCS([TOO_SOON] * _AGENT.TCS_BUSY_RETRY_MAX)
+
+    ok, msg = _dispatch(tcs, job="pong_scan")
+
+    assert ok is False
+    assert msg == (f"pong_scan: /path not accepted in {_AGENT.TCS_BUSY_RETRY_MAX} attempts "
+                   f"(last refusal: program track starts too soon (< 10 seconds from now)); "
+                   f"scan not launched."), msg
+    assert [c[0] for c in tcs.calls].count("scan_pattern") == _AGENT.TCS_BUSY_RETRY_MAX
+    assert ("abort",) not in tcs.calls
+
+
+@pytest.mark.parametrize("last, reason", [
+    (TOO_SOON, "program track starts too soon (< 10 seconds from now)"),
+    (BUSY, "HTTP 503"),
+], ids=["busy-then-too-soon", "too-soon-then-busy"])
+def test_the_failure_after_a_mixed_run_of_refusals_names_the_last_one(sync_reactor, last, reason):
+    """Busy and too-soon refusals share one count of attempts; a mixed run that uses
+    it up fails naming the last refusal."""
+    other = BUSY if last is TOO_SOON else TOO_SOON
+    tcs = _PathRefusalsTCS([other] * (_AGENT.TCS_BUSY_RETRY_MAX - 1) + [last])
+
+    ok, msg = _dispatch(tcs)
+
+    assert ok is False
+    assert msg == (f"source_scan: /path not accepted in {_AGENT.TCS_BUSY_RETRY_MAX} attempts "
+                   f"(last refusal: {reason}); scan not launched."), msg
+    assert [c[0] for c in tcs.calls].count("scan_pattern") == _AGENT.TCS_BUSY_RETRY_MAX
+
+
+def test_an_abort_between_too_soon_attempts_stops_without_another_post(sync_reactor):
+    """A stop after a too-soon refusal ends the dispatch before the next POST, with the
+    stop's /abort."""
+    session = _FakeSession(status="running")
+    tcs = _PathRefusalsTCS([TOO_SOON] * _AGENT.TCS_BUSY_RETRY_MAX,
+                           on_refusal=lambda: setattr(session, "status", "stopping"))
+
+    ok, msg = _dispatch(tcs, session=session, job="daisy_scan")
+
+    assert (ok, msg) == (True, "daisy_scan aborted before /path POST; /abort sent.")
+    assert [c[0] for c in tcs.calls].count("scan_pattern") == 1
+    assert tcs.calls.count(("abort",)) == 1
+
+
+#: Transit (s) of the too-soon refusal in the drift-bound test below.
+DRIFT_TRANSIT_SEC = 15.0
+
+
+def test_too_soon_retries_stop_at_the_re_floor_drift_bound(clock):
+    """A too-soon retry whose start, allowance included, has moved more than
+    MAX_REFLOOR_DRIFT_SEC from the built one is refused before its POST. The first
+    POST, 2 s of slew polls after the build, floors the canned 5 s start 9 s later
+    (2 + 12 - 5), so the retry's drift is 9 + 15 = 24 s on the clock alone and
+    9 + 2 x 15 = 39 s with the 15 s allowance, either side of the 30 s bound."""
+    build = _recording_build(5.0)
+    tcs = _PathRefusalsTCS([TOO_SOON] * _AGENT.TCS_BUSY_RETRY_MAX, clock=clock,
+                           transit=DRIFT_TRANSIT_SEC)
+
+    ok, msg = _dispatch(tcs, build_fn=build)
+
+    first_drift = tcs.post_clock[0] + _AGENT.SCAN_DISPATCH_BUFFER_SEC - build.starts[0]
+    assert first_drift + DRIFT_TRANSIT_SEC <= _AGENT.MAX_REFLOOR_DRIFT_SEC  # clock alone: under
+    with_allowance = first_drift + 2 * DRIFT_TRANSIT_SEC
+    assert with_allowance > _AGENT.MAX_REFLOOR_DRIFT_SEC
+    assert ok is False
+    assert msg == (f"source_scan: re-floor advanced start_time by {with_allowance:.1f} s "
+                   f"(> {_AGENT.MAX_REFLOOR_DRIFT_SEC:.0f} s) after the build, the slew and any "
+                   f"/path retries; the trajectory geometry is stale. Refusing to POST; "
+                   f"redispatch."), msg
+    assert [c[0] for c in tcs.calls].count("scan_pattern") == 1
+    assert ("abort",) not in tcs.calls
+
+
+def test_too_soon_retries_floor_past_the_longest_refusal(clock):
+    """A quicker second too-soon refusal does not shrink the allowance: the third start
+    is its clock read plus the first, longer transit plus the dispatch buffer."""
+    longer, shorter = 1.0, TRANSIT_SEC
+    tcs = _PathRefusalsTCS([TOO_SOON, TOO_SOON], clock=clock, transit=[longer, shorter])
+
+    ok, msg = _dispatch(tcs)
+
+    assert ok is True, msg
+    third = [c[1]["start_time"] for c in tcs.calls if c[0] == "scan_pattern"][2]
+    assert third - tcs.post_clock[2] == pytest.approx(longer + _AGENT.SCAN_DISPATCH_BUFFER_SEC)
+
+
+#: Go's refusal of a path whose points come closer than 50 ms (pathCmd.Check at TCS
+#: 4c52e82), as the OCS API relays it.
+POINTS_TOO_CLOSE = _Resp(200, body={"status": "error",
+                                    "message": "points are separated by less than 50 ms"})
+
+#: The OCS API's own failure: HTTP 500 with a plain-text body.
+OCS_API_FAILURE = _Resp(500, text="Internal Server Error", body=None)
+
+
+@pytest.mark.parametrize("second, aborted", [
+    (POINTS_TOO_CLOSE, False), (OCS_API_FAILURE, True),
+], ids=["go-refusal", "ocs-api-error"])
+def test_a_refusal_after_a_too_soon_one_is_handled_as_its_own(sync_reactor, second, aborted):
+    """After a too-soon refusal, a Go TCS refusal fails at once with no /abort and an
+    OCS API error fails with one; neither failure says too soon."""
+    tcs = _PathRefusalsTCS([TOO_SOON, second])
+
+    ok, msg = _dispatch(tcs)
+
+    assert ok is False
+    assert [c[0] for c in tcs.calls].count("scan_pattern") == 2
+    assert (("abort",) in tcs.calls) is aborted
+    assert "too soon" not in msg, msg
+
+
+def test_a_too_soon_refusal_on_all_but_the_last_attempt_launches_the_scan(sync_reactor):
+    """Refused as too soon TCS_BUSY_RETRY_MAX - 1 times, the scan launches on the last
+    attempt."""
+    tcs = _PathRefusalsTCS([TOO_SOON] * (_AGENT.TCS_BUSY_RETRY_MAX - 1))
+
+    ok, msg = _dispatch(tcs)
+
+    assert ok is True, msg
+    assert [c[0] for c in tcs.calls].count("scan_pattern") == _AGENT.TCS_BUSY_RETRY_MAX
+    assert ("abort",) not in tcs.calls
+
+
+def test_the_transit_allowance_outlives_a_busy_refusal(clock):
+    """A busy refusal after a too-soon one keeps the allowance: the third start is its
+    clock read plus the too-soon transit plus the dispatch buffer."""
+    tcs = _PathRefusalsTCS([TOO_SOON, BUSY], clock=clock, transit=[1.0])
+
+    ok, msg = _dispatch(tcs)
+
+    assert ok is True, msg
+    third = [c[1]["start_time"] for c in tcs.calls if c[0] == "scan_pattern"][2]
+    assert third - tcs.post_clock[2] == pytest.approx(1.0 + _AGENT.SCAN_DISPATCH_BUFFER_SEC)
+
+
+# ---------------------------------------------------------------------------
 # Transport failures. aculib.post() raises SystemExit on any requests error, and a
 # read timeout can come after the Go TCS took the command, so the runner sends one
 # /abort and fails the scan without sending the command again.
@@ -1071,7 +1281,7 @@ def test_path_post_transport_failure_reports_the_abort_note(sync_reactor):
 def test_a_path_post_that_fails_after_the_path_start_says_the_scan_may_have_run(clock):
     """A /path POST whose reply is lost fails at the 30 s read timeout, by which time a
     dispatch-now path, re-floored to start SCAN_DISPATCH_BUFFER_SEC after the POST, has
-    played for 20 s if the Go TCS took it; the /abort is sent after the start, so the
+    played for 18 s if the Go TCS took it; the /abort is sent after the start, so the
     failure text says the scan may have run and does not say it was not launched."""
 
     class _LateTransportFailTCS(_TransportFailTCS):
@@ -1269,7 +1479,7 @@ def test_early_drain_reports_truncated_scan(sync_reactor, abort_reply, outcome):
 
 def test_drain_within_tolerance_reports_success(sync_reactor):
     """A drain within SCAN_EARLY_DRAIN_TOL_SEC of the scheduled end is a
-    completion: the canned scan ends ~11 s out (1 s of points after the 10 s
+    completion: the canned scan ends ~13 s out (1 s of points after the 12 s
     floor), inside the 30 s tolerance."""
     tcs = _FakeTCS()  # running-then-drained; near-now scheduled end
 
@@ -1316,7 +1526,7 @@ def test_backstop_reports_unconfirmed_completion(sync_reactor, monkeypatch):
     """With no drained signal, the time backstop ends the scan as a success
     flagged unconfirmed; the deadline is put in the past so it trips on the first
     completion poll."""
-    # The canned scan ends about 11 s out, so any settle below -11 s puts the
+    # The canned scan ends about 13 s out, so any settle below -13 s puts the
     # deadline in the past; -60 s does so with room.
     monkeypatch.setattr(_AGENT, "SCAN_SETTLE_SEC", -60.0)
     # This track's points sit on the stack in ProgramTrack (the latch arms) but
@@ -1667,15 +1877,27 @@ def test_path_post_retries_a_busy_relayed_as_200_then_succeeds(sync_reactor, gat
     assert len(tcs.app.state.recorder.path_bodies) == 2
 
 
-def test_path_post_fails_at_once_on_a_refusal_relayed_as_200(sync_reactor, gateway):
-    """Any other refusal relayed as HTTP 200 fails after a single POST, with the
-    TCS's message in the failure text."""
+def test_path_post_retries_a_too_soon_relayed_as_200_then_succeeds(sync_reactor, gateway):
+    """A too-soon refusal relayed as HTTP 200 is retried with no /abort, and the second
+    POST is accepted."""
     tcs = _GatewayTCS(gateway, path=[gateway.GO_START_TOO_SOON])
 
     ok, msg = _dispatch(tcs)
 
+    assert ok is True, msg
+    assert len(tcs.app.state.recorder.path_bodies) == 2
+    assert ("abort",) not in tcs.calls
+
+
+def test_path_post_fails_at_once_on_a_refusal_relayed_as_200(sync_reactor, gateway):
+    """Any other refusal relayed as HTTP 200 fails after a single POST, with the
+    TCS's message in the failure text."""
+    tcs = _GatewayTCS(gateway, path=[gateway.GO_AZIMUTH_OUT_OF_RANGE])
+
+    ok, msg = _dispatch(tcs)
+
     assert ok is False
-    assert gateway.GO_START_TOO_SOON in msg
+    assert gateway.GO_AZIMUTH_OUT_OF_RANGE in msg
     assert len(tcs.app.state.recorder.path_bodies) == 1
 
 
@@ -2401,7 +2623,7 @@ def test_abort_task_through_the_ocs_api_stops_a_running_path_then_finds_none(syn
 
 
 # ---------------------------------------------------------------------------
-# session.data: the runner publishes its phase (building, slewing, holding,
+# session.data: the runner publishes its phase (building, slewing, waiting, holding,
 # scanning) with the slew target, the posted start_time and the scan_params keys
 # the build does not read, so a caller can tune the readout once the dish holds
 # the scan's start and an operator can see where a dispatch stands.
@@ -2455,7 +2677,7 @@ def test_runner_publishes_its_phases_in_session_data(clock):
 def test_the_phase_stays_holding_until_the_scheduled_start(clock):
     """With the track on the ACU from the first read after the POST, the phase
     reads 'holding' at every read before the scheduled start_time and
-    'scanning' at every read after it: a caller tuning the readout in the hold
+    'scanning' at every read after it: a caller watching the phase
     must not see the scan begun because the stack holds its points."""
     session = _RecordingSession()
     tcs = _TimedTCS(clock, session=session)
@@ -2533,7 +2755,7 @@ def test_slewing_is_published_once_the_move_to_is_accepted(sync_reactor):
 
 def test_a_refused_path_post_leaves_the_phase_at_slewing(sync_reactor):
     """'holding' means the POST was accepted: a refused /path leaves the last
-    phase at 'slewing', so a caller waiting to tune never sees a hold for a scan
+    phase at 'slewing', so a caller never sees 'holding' for a scan
     the Go TCS did not queue."""
     tcs = _Reject400TCS()
     session = _RecordingSession()
@@ -2599,3 +2821,496 @@ def test_the_module_key_is_published_as_sent_on_every_snapshot(clock):
     assert [s["phase"] for s in session.snapshots] == ["building", "slewing", "holding", "scanning"]
     for snap in session.snapshots:
         assert snap["module"] == module
+
+
+# ---------------------------------------------------------------------------
+# The wait (see PATH_POST_LEAD_SEC): for a later start the runner waits at the scan
+# start in phase 'waiting', checks the dish and POSTs the path PATH_POST_LEAD_SEC
+# before that start.
+# ---------------------------------------------------------------------------
+
+
+#: Seconds from the build to a scheduled start well past PATH_POST_LEAD_SEC.
+SCHEDULED_START_IN = 60.0
+
+
+def _recording_build(start_in):
+    """``_canned(start_in)`` that records each start_time as built in ``build.starts``."""
+
+    def build(**kwargs):
+        result = _canned(start_in=start_in)(**kwargs)
+        build.starts.append(result["payload"]["start_time"])
+        return result
+
+    build.starts = []
+    return build
+
+
+def test_a_path_for_a_later_start_waits_until_its_lead(clock):
+    """A start a minute out is posted as built, PATH_POST_LEAD_SEC before it, after a
+    'waiting' phase between 'slewing' and 'holding'."""
+    session = _RecordingSession()
+    posted_at = []
+    tcs = _TimedTCS(clock, session=session, on_path_accepted=lambda: posted_at.append(clock[0]))
+    build = _recording_build(SCHEDULED_START_IN)
+
+    ok, msg = _dispatch(tcs, session=session, build_fn=build)
+
+    assert ok is True, msg
+    assert tcs.posted["start_time"] == build.starts[0]
+    [post] = posted_at
+    assert build.starts[0] - post == pytest.approx(_AGENT.PATH_POST_LEAD_SEC)
+    assert [s["phase"] for s in session.snapshots] == [
+        "building", "slewing", "waiting", "holding", "scanning"]
+
+
+def test_a_start_inside_the_lead_is_posted_without_a_wait(clock):
+    """A start within PATH_POST_LEAD_SEC at the dish's arrival is posted at once,
+    re-floored to the dispatch buffer, with no 'waiting' phase."""
+    session = _RecordingSession()
+    posted_at = []
+    tcs = _TimedTCS(clock, session=session, on_path_accepted=lambda: posted_at.append(clock[0]))
+
+    ok, msg = _dispatch(tcs, session=session)
+
+    assert ok is True, msg
+    assert tcs.posted["start_time"] - posted_at[0] == pytest.approx(
+        _AGENT.SCAN_DISPATCH_BUFFER_SEC)
+    assert "waiting" not in [s["phase"] for s in session.snapshots]
+
+
+def test_a_stop_during_the_wait_sends_no_path(clock, monkeypatch):
+    """A stop during the wait ends it before the path's lead with no read of the dish
+    and no /path; the stop's /abort is sent and the phase stays 'waiting'."""
+    session = _RecordingSession()
+    read_phases = []  # the phase at each status read
+
+    def sleep(seconds):
+        clock[0] += seconds
+        if session.data.get("phase") == "waiting":
+            session.status = "stopping"
+        return defer.succeed(None)
+
+    monkeypatch.setattr(_AGENT, "dsleep", sleep)
+    tcs = _TimedTCS(clock, session=session,
+                    on_status_read=lambda: read_phases.append(session.data.get("phase")))
+    build = _recording_build(SCHEDULED_START_IN)
+
+    ok, msg = _dispatch(tcs, session=session, build_fn=build, job="pong_scan")
+
+    assert (ok, msg) == (True, "pong_scan aborted before /path POST; /abort sent.")
+    assert "scan_pattern" not in [c[0] for c in tcs.calls]
+    assert tcs.calls.count(("abort",)) == 1
+    assert session.data["phase"] == "waiting"
+    assert "waiting" not in read_phases, read_phases
+    assert clock[0] < build.starts[0] - _AGENT.PATH_POST_LEAD_SEC
+
+
+def _at_start_tol_deg():
+    """Largest distance (deg) from the slew target, on either axis, the read after the
+    wait accepts."""
+    return _AGENT.POINTING_CORRECTION_MAX_DEG + _AGENT.SLEW_ARRIVAL_TOL_DEG
+
+
+#: How far (deg) inside or outside that distance the tests below put the dish.
+TOL_STEP_DEG = 0.01
+
+#: How late (s) the wake-up that ends the wait comes, under and over
+#: PATH_POST_MARGIN_SEC.
+LATE_UNDER_MARGIN_SEC = 0.3
+LATE_OVER_MARGIN_SEC = 1.5
+
+
+def _read_after_the_wait(session, change):
+    """A ``slew_read`` that applies ``change`` to the reads made while ``session``
+    shows 'waiting'."""
+    def read(status):
+        return change(status) if session.data.get("phase") == "waiting" else status
+    return read
+
+
+def test_a_dish_moved_during_the_wait_is_refused_without_sending_the_path(clock):
+    """A dish moved past the tolerance in azimuth during the wait gets no /path and no
+    /abort, and the phase stays 'waiting'."""
+    session = _RecordingSession()
+    tol = _at_start_tol_deg()
+    moved_az = ENC_AZ + tol + TOL_STEP_DEG
+    tcs = _TimedTCS(clock, session=session, slew_read=_read_after_the_wait(
+        session, lambda s: dict(s, AzimuthCurrentPosition=moved_az)))
+
+    ok, msg = _dispatch(tcs, session=session, build_fn=_recording_build(SCHEDULED_START_IN),
+                        job="daisy_scan")
+
+    assert ok is False
+    assert msg == (f"daisy_scan: scan not launched after the wait at the scan start "
+                   f"(azimuth current {moved_az:.4f} is over {tol:.2f} deg from "
+                   f"the target {ENC_AZ:.4f}); redispatch."), msg
+    assert "scan_pattern" not in [c[0] for c in tcs.calls]
+    assert ("abort",) not in tcs.calls
+    assert session.data["phase"] == "waiting"
+
+
+@pytest.mark.parametrize("error", [
+    SystemExit(-1),
+    requests.exceptions.ReadTimeout("read timed out"),
+    RuntimeError("get_status: HTTP 503"),
+], ids=["connection-error", "read-timeout", "http-error"])
+def test_each_way_the_read_after_the_wait_fails_refuses_the_path(clock, error):
+    """aculib's get_status fails three ways (SystemExit(-1) on a connection error,
+    requests' ReadTimeout past TCS_HTTP_TIMEOUT, RuntimeError on a reply other than
+    HTTP 200); after the wait each gets no /path and no /abort."""
+    session = _RecordingSession()
+
+    def fail(status):
+        raise error
+
+    tcs = _TimedTCS(clock, session=session, slew_read=_read_after_the_wait(session, fail))
+
+    ok, msg = _dispatch(tcs, session=session, build_fn=_recording_build(SCHEDULED_START_IN),
+                        job="daisy_scan")
+
+    assert ok is False
+    assert msg == ("daisy_scan: scan not launched after the wait at the scan start "
+                   f"(status read failed ({error})); redispatch."), msg
+    assert "scan_pattern" not in [c[0] for c in tcs.calls]
+    assert ("abort",) not in tcs.calls
+    assert session.data["phase"] == "waiting"
+
+
+def test_the_read_after_the_wait_does_not_refuse_over_a_speed(clock):
+    """A dish read once after the wait, off the target but inside the tolerance on both
+    axes and with the azimuth moving, still gets its path."""
+    session = _RecordingSession()
+    inside = _at_start_tol_deg() - TOL_STEP_DEG
+    after_the_wait = []  # each read made while the phase shows 'waiting'
+
+    def off_target_and_moving(status):
+        after_the_wait.append(status)
+        return dict(status, AzimuthCurrentPosition=ENC_AZ + inside,
+                    ElevationCurrentPosition=ENC_EL - inside, AzimuthCurrentVelocity=0.5)
+
+    tcs = _TimedTCS(clock, session=session,
+                    slew_read=_read_after_the_wait(session, off_target_and_moving))
+
+    ok, msg = _dispatch(tcs, session=session, build_fn=_recording_build(SCHEDULED_START_IN))
+
+    assert ok is True, msg
+    assert len(after_the_wait) == 1, after_the_wait
+    assert "scan_pattern" in [c[0] for c in tcs.calls]
+
+
+def _late_last_wake(clock, session, build, late):
+    """A ``dsleep`` on ``clock`` whose sleep ending the wait wakes ``late`` s after the
+    built start less PATH_POST_LEAD_SEC."""
+    def sleep(seconds):
+        clock[0] += seconds
+        post_at = build.starts[0] - _AGENT.PATH_POST_LEAD_SEC
+        if session.data.get("phase") == "waiting" and clock[0] >= post_at - 1e-6:
+            clock[0] += late
+        return defer.succeed(None)
+    return sleep
+
+
+def test_a_wake_up_late_by_less_than_the_margin_keeps_the_scheduled_start(clock, monkeypatch):
+    """A wake-up late by less than PATH_POST_MARGIN_SEC posts the start as built."""
+    session = _RecordingSession()
+    build = _recording_build(SCHEDULED_START_IN)
+    monkeypatch.setattr(_AGENT, "dsleep",
+                        _late_last_wake(clock, session, build, LATE_UNDER_MARGIN_SEC))
+    tcs = _TimedTCS(clock, session=session)
+
+    ok, msg = _dispatch(tcs, session=session, build_fn=build)
+
+    assert ok is True, msg
+    assert tcs.posted["start_time"] == build.starts[0]
+
+
+def test_a_wake_up_late_by_more_than_the_margin_moves_the_start_by_the_excess(clock, monkeypatch):
+    """A wake-up late by more than PATH_POST_MARGIN_SEC posts a start re-floored at the
+    POST, later than the built one by the excess."""
+    session = _RecordingSession()
+    build = _recording_build(SCHEDULED_START_IN)
+    monkeypatch.setattr(_AGENT, "dsleep",
+                        _late_last_wake(clock, session, build, LATE_OVER_MARGIN_SEC))
+    posted_at = []
+    tcs = _TimedTCS(clock, session=session, on_path_accepted=lambda: posted_at.append(clock[0]))
+
+    ok, msg = _dispatch(tcs, session=session, build_fn=build)
+
+    assert ok is True, msg
+    assert tcs.posted["start_time"] - posted_at[0] == pytest.approx(
+        _AGENT.SCAN_DISPATCH_BUFFER_SEC)
+    assert tcs.posted["start_time"] - build.starts[0] == pytest.approx(
+        LATE_OVER_MARGIN_SEC - _AGENT.PATH_POST_MARGIN_SEC)
+
+
+@pytest.mark.parametrize("past_the_lead, waits", [
+    (0.5, True), (0.0, False), (-0.5, False),
+], ids=["half-a-second-past-the-lead", "on-the-lead", "half-a-second-inside-the-lead"])
+def test_the_path_waits_only_for_a_start_past_the_lead_at_arrival(clock, past_the_lead, waits):
+    """Half a second past PATH_POST_LEAD_SEC at the dish's arrival the path waits that
+    half second; on the lead or half a second inside it, it is posted at the arrival.
+    Each keeps the start the build gave, which is past the dispatch buffer."""
+    clock[0] = 1.8e9  # a whole number of seconds, so the sums below are exact
+    slew_sec = 2 * _AGENT.SLEW_STATUS_POLL_SEC  # the fake's two gate polls
+    arrival = clock[0] + slew_sec
+    session = _RecordingSession()
+    posted_at = []
+    tcs = _TimedTCS(clock, session=session, on_path_accepted=lambda: posted_at.append(clock[0]))
+    build = _recording_build(slew_sec + _AGENT.PATH_POST_LEAD_SEC + past_the_lead)
+
+    ok, msg = _dispatch(tcs, session=session, build_fn=build)
+
+    assert ok is True, msg
+    assert ("waiting" in [s["phase"] for s in session.snapshots]) is waits
+    assert posted_at == [arrival + max(past_the_lead, 0.0)]
+    assert tcs.posted["start_time"] == build.starts[0]
+
+
+def test_a_stop_during_the_wait_is_acted_on_within_a_second(clock, monkeypatch):
+    """The wait sleeps at most PATH_POST_WAIT_POLL_SEC (1 s) at a time, so a stop that
+    lands as it begins sends the /abort a second later, not at the path's lead."""
+    clock[0] = 1.8e9  # a whole number of seconds, so the difference below is exact
+    session = _RecordingSession()
+    stopped_at = []
+
+    def sleep(seconds):
+        if session.data.get("phase") == "waiting" and not stopped_at:
+            session.status = "stopping"
+            stopped_at.append(clock[0])
+        clock[0] += seconds
+        return defer.succeed(None)
+
+    monkeypatch.setattr(_AGENT, "dsleep", sleep)
+    tcs = _TimedTCS(clock, session=session)
+    aborted_at = []
+    abort = tcs.abort
+    tcs.abort = lambda: aborted_at.append(clock[0]) or abort()
+
+    ok, msg = _dispatch(tcs, session=session, build_fn=_recording_build(SCHEDULED_START_IN),
+                        job="pong_scan")
+
+    assert (ok, msg) == (True, "pong_scan aborted before /path POST; /abort sent.")
+    [stopped], [aborted] = stopped_at, aborted_at
+    assert aborted - stopped == 1.0
+
+
+def test_a_later_start_is_posted_thirteen_seconds_before_it(clock):
+    """The lead is the 12 s dispatch buffer plus the 1 s margin: a start a minute out
+    is posted 13 s before it."""
+    posted_at = []
+    tcs = _TimedTCS(clock, on_path_accepted=lambda: posted_at.append(clock[0]))
+    build = _recording_build(SCHEDULED_START_IN)
+
+    ok, msg = _dispatch(tcs, build_fn=build)
+
+    assert ok is True, msg
+    assert build.starts[0] - posted_at[0] == pytest.approx(13.0)
+
+
+# ---------------------------------------------------------------------------
+# The read after the wait. The Go TCS runs no command for a waiting path, so another
+# client can command the ACU; the runner reads the dish when the wait ends and before
+# a busy retry, and sends the path only to a dish still in Preset at the scan start.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("change, reason", [
+    (lambda s: dict(s, AzimuthMode="Stop", ElevationMode="Stop"), "azimuth mode is 'Stop', not Preset"),
+    (lambda s: dict(s, AzimuthMode="Stop"), "azimuth mode is 'Stop', not Preset"),
+    (lambda s: dict(s, ElevationMode="Stop"), "elevation mode is 'Stop', not Preset"),
+    (lambda s: _without(s, "AzimuthMode"), "azimuth mode is None, not Preset"),
+    (lambda s: dict(s, ElevationMode=None), "elevation mode is None, not Preset"),
+], ids=["both-axes-in-stop", "azimuth-in-stop", "elevation-in-stop", "mode-absent", "mode-null"])
+def test_a_dish_out_of_preset_after_the_wait_is_refused_without_sending_the_path(clock, change,
+                                                                                 reason):
+    """A dish at the scan start with an axis out of Preset, or without a mode, after
+    the wait gets no /path and no /abort; a Go TCS /reset (tel.Stop() in its handler
+    at TCS 4c52e82) leaves both axes in Stop with the dish in place."""
+    session = _RecordingSession()
+    tcs = _TimedTCS(clock, session=session, slew_read=_read_after_the_wait(session, change))
+
+    ok, msg = _dispatch(tcs, session=session, build_fn=_recording_build(SCHEDULED_START_IN),
+                        job="constant_el_scan")
+
+    assert ok is False
+    assert msg == (f"constant_el_scan: scan not launched after the wait at the scan start "
+                   f"({reason}); redispatch."), msg
+    assert "scan_pattern" not in [c[0] for c in tcs.calls]
+    assert ("abort",) not in tcs.calls
+
+
+def test_a_dish_moved_in_elevation_during_the_wait_is_refused(clock):
+    """A dish moved past the tolerance in elevation alone during the wait gets no /path
+    and no /abort."""
+    session = _RecordingSession()
+    moved_el = ENC_EL - _at_start_tol_deg() - TOL_STEP_DEG
+    tcs = _TimedTCS(clock, session=session, slew_read=_read_after_the_wait(
+        session, lambda s: dict(s, ElevationCurrentPosition=moved_el)))
+
+    ok, msg = _dispatch(tcs, session=session, build_fn=_recording_build(SCHEDULED_START_IN))
+
+    assert ok is False
+    assert f"(elevation current {moved_el:.4f} is over" in msg, msg
+    assert "scan_pattern" not in [c[0] for c in tcs.calls]
+    assert ("abort",) not in tcs.calls
+
+
+@pytest.mark.parametrize("axis", ["Azimuth", "Elevation"])
+@pytest.mark.parametrize("change", [
+    _without,
+    lambda status, key: dict(status, **{key: None}),
+], ids=["key-absent", "value-null"])
+def test_a_read_after_the_wait_without_a_position_is_refused(clock, axis, change):
+    """A read after the wait whose current position on an axis is absent or null (the
+    OCS API serves a value it does not have as null) gets no /path and no /abort."""
+    session = _RecordingSession()
+    key = f"{axis}CurrentPosition"
+    tcs = _TimedTCS(clock, session=session, slew_read=_read_after_the_wait(
+        session, lambda status: change(status, key)))
+
+    ok, msg = _dispatch(tcs, session=session, build_fn=_recording_build(SCHEDULED_START_IN),
+                        job="pong_scan")
+
+    assert ok is False
+    assert msg == (f"pong_scan: scan not launched after the wait at the scan start "
+                   f"({axis.lower()} current position missing); redispatch."), msg
+    assert "scan_pattern" not in [c[0] for c in tcs.calls]
+    assert ("abort",) not in tcs.calls
+
+
+def test_a_dish_on_the_tolerance_after_the_wait_still_gets_its_path(clock):
+    """A dish exactly the tolerance from the target still gets its path, as the slew
+    gate treats its own tolerances (a target at azimuth 0 makes the distance exact)."""
+    session = _RecordingSession()
+    tol = _at_start_tol_deg()
+    tcs = _TimedTCS(clock, session=session, slew_read=_read_after_the_wait(
+        session, lambda s: dict(s, AzimuthCurrentPosition=tol)))
+
+    ok, msg = _dispatch(tcs, session=session,
+                        build_fn=_canned(start_in=SCHEDULED_START_IN, encoder_az=0.0))
+
+    assert ok is True, msg
+    assert "scan_pattern" in [c[0] for c in tcs.calls]
+
+
+class _ErrorLog(_Log):
+    """Keeps each error the runner logs, formatted from its keyword arguments."""
+
+    def __init__(self):
+        self.errors = []
+
+    def error(self, msg, *a, **k):
+        self.errors.append(msg.format(**k))
+
+
+def _raise_http_503(status):
+    raise RuntimeError("get_status: HTTP 503")
+
+
+def _moved_reason():
+    """The reason the read after the wait gives for a dish 1 deg off in azimuth."""
+    return (f"azimuth current {ENC_AZ + 1.0:.4f} is over {_at_start_tol_deg():.2f} deg "
+            f"from the target {ENC_AZ:.4f}")
+
+
+@pytest.mark.parametrize("change, reason", [
+    (lambda s: dict(s, AzimuthCurrentPosition=ENC_AZ + 1.0), _moved_reason),
+    (_raise_http_503, lambda: "status read failed (get_status: HTTP 503)"),
+], ids=["moved", "read-failed"])
+def test_a_refusal_after_the_wait_is_logged_with_its_reason(clock, change, reason):
+    """A refusal after the wait logs one error naming the job and the reason, in the
+    keyword form the agent's logger formats."""
+    session = _RecordingSession()
+    tcs = _TimedTCS(clock, session=session, slew_read=_read_after_the_wait(session, change))
+    agent = _make_agent(tcs)
+    agent.log = _ErrorLog()
+
+    ok, _ = _dispatch(tcs, agent=agent, session=session,
+                      build_fn=_recording_build(SCHEDULED_START_IN), job="daisy_scan")
+
+    assert ok is False
+    assert agent.log.errors == [
+        f"daisy_scan: scan not launched after the wait at the scan start ({reason()})"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: s,
+    lambda s: dict(s, AzimuthCurrentPosition=ENC_AZ + 1.0),
+    _raise_http_503,
+], ids=["dish-in-place", "dish-moved", "read-failed"])
+def test_a_stop_during_the_read_after_the_wait_sends_no_path(clock, change):
+    """A stop that lands during the read after the wait is reported as the stop,
+    whatever the read shows: no /path, the stop's /abort, no redispatch."""
+    session = _RecordingSession()
+
+    def stop_on_the_read_after_the_wait():
+        if session.data.get("phase") == "waiting":
+            session.status = "stopping"
+
+    tcs = _TimedTCS(clock, session=session, on_status_read=stop_on_the_read_after_the_wait,
+                    slew_read=_read_after_the_wait(session, change))
+
+    ok, msg = _dispatch(tcs, session=session, build_fn=_recording_build(SCHEDULED_START_IN),
+                        job="pong_scan")
+
+    assert (ok, msg) == (True, "pong_scan aborted before /path POST; /abort sent.")
+    assert "scan_pattern" not in [c[0] for c in tcs.calls]
+    assert tcs.calls.count(("abort",)) == 1
+
+
+def _count_reads_at_each_post(tcs):
+    """``tcs`` with ``reads_at_post``: how many status reads it had answered before
+    each /path POST."""
+    tcs.reads_at_post = []
+    post = tcs.scan_pattern
+
+    def scan_pattern(payload):
+        tcs.reads_at_post.append(tcs._poll)
+        return post(payload)
+
+    tcs.scan_pattern = scan_pattern
+    return tcs
+
+
+def test_a_busy_refusal_after_the_wait_refuses_a_dish_moved_by_the_retry(clock):
+    """A dish moved between a busy refusal after the wait and its retry is refused:
+    one /path, no second, no /abort."""
+    moved = []
+
+    def move_after_the_refusal(status):
+        return dict(status, AzimuthCurrentPosition=ENC_AZ + 1.0) if moved else status
+
+    tcs = _PathRefusalsTCS([BUSY], clock=clock, on_refusal=lambda: moved.append(True),
+                           slew_read=move_after_the_refusal)
+
+    ok, msg = _dispatch(tcs, build_fn=_recording_build(SCHEDULED_START_IN), job="constant_el_scan")
+
+    assert ok is False
+    assert msg == (f"constant_el_scan: scan not launched after the wait at the scan start "
+                   f"({_moved_reason()}); redispatch."), msg
+    assert [c[0] for c in tcs.calls].count("scan_pattern") == 1
+    assert ("abort",) not in tcs.calls
+
+
+def test_a_busy_refusal_after_the_wait_reads_the_dish_before_the_retry(clock):
+    """After the wait a busy refusal's retry follows a read of the dish, and a dish
+    still at the scan start gets its path."""
+    tcs = _count_reads_at_each_post(_PathRefusalsTCS([BUSY], clock=clock))
+
+    ok, msg = _dispatch(tcs, build_fn=_recording_build(SCHEDULED_START_IN))
+
+    assert ok is True, msg
+    first, second = tcs.reads_at_post
+    assert second == first + 1
+
+
+def test_a_busy_refusal_without_a_wait_is_retried_without_a_read(sync_reactor):
+    """With no wait, a busy refusal is retried with no status read in between."""
+    tcs = _count_reads_at_each_post(_PathRefusalsTCS([BUSY]))
+
+    ok, msg = _dispatch(tcs)
+
+    assert ok is True, msg
+    first, second = tcs.reads_at_post
+    assert second == first

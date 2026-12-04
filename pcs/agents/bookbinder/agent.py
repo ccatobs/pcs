@@ -554,6 +554,8 @@ class Level0_Verifier:
             self.verification_log = self.verification_log + '\n'
             verified = False
         #
+        print('verified', verified)
+        print('len(self.not_matching', len(self.not_matching))
         status = (verified) and (len(self.not_matching)==0)
         if status is True:
             self.verification_file = f'{self.h5_file}'.replace('.', '_')

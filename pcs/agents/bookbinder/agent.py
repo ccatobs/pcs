@@ -159,7 +159,8 @@ class BookbinderAgent:
         #    return
         #
         print('beginning _verify_book')
-        verifier = Level0_Verifier(self.hk_root, self.det_root, self.det_name, self.det_date, self.sess_id, \
+        verifier = Level0_Verifier(self.hk_root, self.local_hk_root, self.local_hk_files, \
+                                       self.det_root, self.det_name, self.det_date, self.sess_id, \
                                        self.h5_output)
         verification_status = verifier.verify()
         #
@@ -460,8 +461,10 @@ class BookbinderAgent:
 class Level0_Verifier:
     """
     """
-    def __init__(self, hk_root, det_root, det_name, det_date, sess_id, h5_file):
+    def __init__(self, hk_root, local_hk_root, local_hk_files, det_root, det_name, det_date, sess_id, h5_file):
         self.hk_root = hk_root
+        self.local_hk_root = local_hk_root
+        self.local_hk_files = local_hk_files
         self.det_root = det_root
         self.det_name = det_name
         self.det_date = det_date

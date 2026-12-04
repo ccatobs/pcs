@@ -25,11 +25,13 @@ pyusb
 libusb
 
 # For Scheduler Loop agent
-astroplan @ git+https://github.com/ccatobs/astroplan.git@main
+# astroplan @ git+https://github.com/ccatobs/astroplan.git@main
 # sun-avoidance @ git+https://github.com/ccatobs/sun-avoidance.git@main
 # astroplan @ git+ssh://git@github.com/ccatobs/astroplan.git@main
-sun-avoidance @ git+ssh://git@github.com/ccatobs/sun-avoidance.git@main
+# sun-avoidance @ git+ssh://git@github.com/ccatobs/sun-avoidance.git@main
 
+# For OpsDB registration agent
+# fystplan @ git+ssh://git@github.com/ccatobs/fyst-scheduler.git@develop
 
 # Docs
 # see docs/requirements.txt

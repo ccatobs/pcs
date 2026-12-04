@@ -15,7 +15,8 @@ devices:
           'acu_name': 'PositionBroadcast'
           'port': 5601
           # ACU simulator v0.7.0 or later needs 'v1' (see stream_schemas).
-          'schema': 'v0'
+          # 'schema': 'v0'
+          'schema': 'v1'
       # Certificates
       'certs':
         'server_cert': '/tls/server.cert.pem'

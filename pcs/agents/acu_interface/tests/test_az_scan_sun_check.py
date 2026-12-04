@@ -37,7 +37,7 @@ SUN_CROSSING_SCAN = {
     "speed": 1.0,
     "num_scans": 5,
     "turnaround_time": 0.0,
-    "start_time": 10.0,
+    "start_time": 12.0,
 }
 SUN_CROSSING_COMMANDED = Time("2026-11-07T13:03:54", scale="utc").unix
 
@@ -92,7 +92,8 @@ def test_a_sweep_through_the_sun_is_refused_and_not_sent(run_az_scan):
     assert ok is False
     assert tcs.scans == []
     assert "Sun" in msg and "not launched" in msg, msg
-    assert SUN_CROSSING_COMMANDED < _breach_unix(msg) < SUN_CROSSING_COMMANDED + 1810.0
+    assert (SUN_CROSSING_COMMANDED < _breach_unix(msg)
+            < SUN_CROSSING_COMMANDED + SUN_CROSSING_SCAN["start_time"] + 1800.0)
 
 
 def test_the_same_sweep_at_night_is_sent_unchanged(run_az_scan):
@@ -144,7 +145,7 @@ def test_a_relative_start_is_read_from_now_and_an_absolute_one_from_itself(run_a
 def test_a_zero_start_allows_for_the_tcs_move(run_az_scan):
     """A 0 starts after the TCS's own move, so the check runs to SLEW_TIMEOUT_SEC
     past now plus the pattern; the Sun enters the zone 115 s after the pattern's
-    nominal end here. A relative 10 s start ends 105 s before it and is sent."""
+    nominal end here. A relative 12 s start ends 103 s before it and is sent."""
     nominal = az_scan_sun_breach(
         **{k: WEST_ARC[k] for k in ("azimuth_range", "elevation")},
         start_unix=WEST_ARC_COMMANDED, duration_sec=WEST_ARC_DURATION_SEC,
@@ -156,7 +157,7 @@ def test_a_zero_start_allows_for_the_tcs_move(run_az_scan):
     assert _breach_unix(msg) == pytest.approx(
         WEST_ARC_COMMANDED + _AGENT.SLEW_TIMEOUT_SEC + WEST_ARC_DURATION_SEC, abs=0.01)
 
-    (ok, _), tcs = run_az_scan(dict(WEST_ARC, start_time=10.0), WEST_ARC_COMMANDED)
+    (ok, _), tcs = run_az_scan(dict(WEST_ARC, start_time=12.0), WEST_ARC_COMMANDED)
     assert ok is True and len(tcs.scans) == 1
 
 

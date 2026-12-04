@@ -154,13 +154,13 @@ def test_absolute_start_in_the_future_is_kept(sent_start_time):
 
 
 @pytest.mark.parametrize("start_time, sent", [
-    (0.0, 0.0), (5.0, 10.0), (-5.0, 10.0), (10.0, 10.0), (30.0, 30.0), (60.0, 60.0),
+    (0.0, 0.0), (5.0, 12.0), (-5.0, 12.0), (12.0, 12.0), (30.0, 30.0), (60.0, 60.0),
 ])
 def test_relative_start_is_floored_to_the_buffer_except_zero(sent_start_time, start_time, sent):
     """Below TCS_RELATIVE_TIME_MAX the value is seconds from now, so the floor
-    is the buffer itself (10 s), in the same relative units; 0, the TCS's
+    is the buffer itself (12 s), in the same relative units; 0, the TCS's
     "start after the move", goes through unchanged."""
-    assert _AGENT.SCAN_DISPATCH_BUFFER_SEC == 10.0
+    assert _AGENT.SCAN_DISPATCH_BUFFER_SEC == 12.0
     assert sent_start_time(start_time) == sent
 
 

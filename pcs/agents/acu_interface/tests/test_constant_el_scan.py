@@ -7,7 +7,7 @@ assert the returned ``/path`` body satisfies *every* rule the Go TCS enforces in
 
 - exactly the three keys ``{start_time, coordsys, points}``; ``coordsys ==
   "Horizon"``;
-- ``start_time`` absolute Unix and >= now + 9.8 s (and >= now + 10 s, the
+- ``start_time`` absolute Unix and >= now + 9.8 s (and >= now + 12 s, the
   :data:`SCAN_DISPATCH_BUFFER_SEC` floor);
 - ``points`` is N x 5; every consecutive ``dt >= 0.05`` s;
 - the first 100 points satisfy az in [-180, 360], el in [el_min, el_max],
@@ -191,7 +191,7 @@ def test_start_time_absolute_and_at_least_9p8s_out(built):
 
 def test_start_time_respects_buffer_floor(built):
     result, now = built
-    # SCAN_DISPATCH_BUFFER_SEC (10 s) floor, stronger than the 9.8 s reject.
+    # SCAN_DISPATCH_BUFFER_SEC (12 s) floor, stronger than the 9.8 s reject.
     assert result["payload"]["start_time"] >= now + SCAN_DISPATCH_BUFFER_SEC - 1e-6
 
 
@@ -850,7 +850,7 @@ def test_refloor_never_moves_a_future_start_earlier():
         "coordsys": "Horizon",
         "points": [[0.0, 100.0, 50.0, 0.5, 0.0]],
     }
-    refloor_payload_start_time(payload, 1000.0)  # now + buffer == 1010 << 5000
+    refloor_payload_start_time(payload, 1000.0)  # now + buffer == 1012 << 5000
     assert payload["start_time"] == 5000.0
 
 
@@ -866,7 +866,7 @@ def test_refloor_drift_seconds_reports_a_stale_advance():
 
     Mirrors ``test_refloor_advances_a_stale_start_time``: build a start just
     above the original floor, re-floor with a now that ran 150 s later, and check
-    the drift equals how far start_time moved (~140 s)."""
+    the drift equals how far start_time moved (150 s)."""
     original = 1000.0 + SCAN_DISPATCH_BUFFER_SEC
     payload = {
         "start_time": original,

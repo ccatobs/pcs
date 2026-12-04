@@ -151,8 +151,9 @@ _SUN_REFUSAL_TIME_FORMAT: str = "%Y-%m-%dT%H:%M:%SZ"
 #: times ``delta``: 30 s caps the lag at 0.125 deg, a fifth of a PrimeCam module's
 #: 0.65 deg FOV radius (1/cos(el) times that in azimuth coordinate), and leaves the
 #: Sun checks up to 0.125 deg of solar motion behind. A source CES planned with no
-#: padding loses up to ``delta`` of its crossing. ``delta`` is 0 unless a
-#: dispatch-now scan's slew ate its lead. The constant-el window form is timed by its
+#: padding loses up to ``delta`` of its crossing. ``delta`` is how far the re-floor
+#: moves the start: by the build, the slew and ``/path`` retries, or after a wait by
+#: what outlasts ``PATH_POST_MARGIN_SEC``. The constant-el window form is timed by its
 #: start alone, so for it the bound only limits how late the scan runs; the field form
 #: sweeps its fixed range while the field crosses it, so a late start loses up to
 #: ``delta`` of the crossing.
@@ -1699,7 +1700,7 @@ def refloor_payload_start_time(payload: dict, now_unix: float) -> dict:
     Each ``build_*_payload`` floors ``start_time`` at *build* time, but
     the PCS task then slews to the scan start and that slew can block up to
     ``SLEW_TIMEOUT_SEC`` (180 s). A dispatch-now scan whose resolved crossing
-    landed only just above the 10 s floor can, by the time the slew finishes, be
+    landed only just above the dispatch-buffer floor can, by the time the slew finishes, be
     *less* than the Go TCS ``pathCmd.Check()`` minimum lead (rejected at
     ``< ~9.8 s`` out by ``checkProgramTrackStartTime`` at TCS ``b7bbbf9``), so
     the POST would fail. Re-floor with a *fresh* ``now`` just before POST so the
@@ -1714,7 +1715,8 @@ def refloor_payload_start_time(payload: dict, now_unix: float) -> dict:
 
     The re-floor shifts *when* the scan plays, not *where*; the caller bounds the
     resulting sidereal staleness via :data:`MAX_REFLOOR_DRIFT_SEC`. ``payload`` is
-    mutated in place and returned; ``now_unix`` is read *after* the slew completes.
+    mutated in place and returned; ``now_unix`` is the caller's clock just before the
+    POST, plus what it allows for the request's transit.
     """
     payload["start_time"] = max(
         float(payload["start_time"]), now_unix + SCAN_DISPATCH_BUFFER_SEC

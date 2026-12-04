@@ -8,7 +8,7 @@ assert the returned ``/path`` body satisfies every rule the Go TCS enforces in
 
 - exactly the three keys ``{start_time, coordsys, points}``; ``coordsys ==
   "Horizon"``;
-- ``start_time`` absolute Unix and >= now + 10 s (the
+- ``start_time`` absolute Unix and >= now + 12 s (the
   :data:`SCAN_DISPATCH_BUFFER_SEC` floor, stronger than the 9.8 s reject);
 - ``points`` is N x 5; every consecutive ``dt >= 0.05`` s;
 - the first 100 points satisfy az in [-180, 360], el in [-90, 180],
@@ -153,7 +153,7 @@ def test_start_time_absolute_and_respects_buffer_floor(built):
     start_time = result["payload"]["start_time"]
     assert start_time > 1e9  # absolute Unix seconds, not relative
     assert start_time >= now + MIN_LEAD_TCS  # checkProgramTrackStartTime at TCS b7bbbf9
-    assert start_time >= now + SCAN_DISPATCH_BUFFER_SEC - 1e-6  # the 10 s floor
+    assert start_time >= now + SCAN_DISPATCH_BUFFER_SEC - 1e-6  # the 12 s floor
 
 
 def test_points_is_n_by_5(built):

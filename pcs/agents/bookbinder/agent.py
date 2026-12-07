@@ -640,8 +640,8 @@ class Level0_Verifier:
                                 adata = np.array(data)
                                 # need to treat strings differently in hdf5
                                 if type(data) == spt3g.core.G3VectorString:
-                                    if not np.array_equal(h5f[data_h5f_key].asstr()[:], data[:]):
-                                        #if not (h5f[data_h5f_key].asstr()[:] == data[:]).all():
+                                    #if not np.array_equal(h5f[data_h5f_key].asstr()[:], data[:]):
+                                    if not (h5f[data_h5f_key].asstr()[:] == data[:]).all():
                                         self.not_matching[data_h5f_key] = (h5f[data_h5f_key].asstr(), data)
                                     else:
                                         self.matching[data_h5f_key] = (h5f[data_h5f_key].asstr(), data)
@@ -741,8 +741,8 @@ class Level0_Verifier:
                             h5f_key = f'/timestream/{bd}/frames/{i}/{k}/names'
                             g3_arr = np.array(obj.names[:], dtype=object)
                             hdf5_arr = np.char.decode(h5f[h5f_key][:].astype('S'), 'utf-8')
-                            if np.array_equal(g3_arr, hdf5_arr):
-                                #if not (g3_arr == hdf5_arr).all():
+                            #if np.array_equal(g3_arr, hdf5_arr):
+                            if not (g3_arr == hdf5_arr).all():
                                 self.not_matching[h5f_key] = (h5f[h5f_key][:], obj.names[:])
                         #
                         else:  # should be a scalar value in attrs

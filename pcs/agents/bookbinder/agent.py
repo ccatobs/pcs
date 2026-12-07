@@ -92,7 +92,7 @@ class BookbinderAgent:
         self.obs_end_time = None
         self.compression = 'gzip'
         self.compression = hdf5plugin.Bitshuffle(nelems=0, cname='lz4')
-        #self.compression_opts = None
+        self.compression_opts = None
         self.to_bind = 'all'
         self.boards_to_include = 'all'
         self.hk_cadence = 5*60
@@ -306,7 +306,7 @@ class BookbinderAgent:
                                     'compression': self.compression,
                                     'track_order': True
                                 }
-                                if self.compression and self.compression_opts is not None:
+                                if self.compression is not None and self.compression_opts is not None:
                                     kwa['compression_opts'] = self.compression_opts
                                 #frames_group_data.create_dataset('data', data=obj.data, compression='szip', track_order=True)
                                 frames_group_data.create_dataset(**kwa)

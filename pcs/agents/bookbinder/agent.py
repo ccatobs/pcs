@@ -630,7 +630,8 @@ class Level0_Verifier:
                         for bi, b in enumerate(frame['blocks']):
                             h5f_key = f'/hk/frames/{i}/blocks/{bi}'
                             times_h5f_key = f'{h5f_key}/times'
-                            if not (h5f[times_h5f_key][:] == b.times[:]).all():
+                            if not np.array_equal(h5f[times_h5f_key][:], b.times[:], equal_nan=True):
+                                #if not (h5f[times_h5f_key][:] == b.times[:]).all():
                                 self.not_matching[times_h5f_key] = (h5f[times_h5f_key][:], b.times)
                             else:
                                 self.matching[times_h5f_key] = (h5f[times_h5f_key][:], b.times)
@@ -639,12 +640,15 @@ class Level0_Verifier:
                                 adata = np.array(data)
                                 # need to treat strings differently in hdf5
                                 if type(data) == spt3g.core.G3VectorString:
-                                    if not (h5f[data_h5f_key].asstr()[:] == data[:]).all():
+                                    if not np.array_equal(h5f[data_h5f_key].asstr()[:], data[:], equal_nan=True):
+                                        #if not (h5f[data_h5f_key].asstr()[:] == data[:]).all():
                                         self.not_matching[data_h5f_key] = (h5f[data_h5f_key].asstr(), data)
                                     else:
                                         self.matching[data_h5f_key] = (h5f[data_h5f_key].asstr(), data)
                                 else:
-                                    if not (h5f[data_h5f_key][:] == data[:]).all():
+                                    # need to check for nan in data since nan != nan
+                                    if not np.array_equal(h5f[data_h5f_key][:], data[:], equal_nan=True):
+                                        #if not (h5f[data_h5f_key][:] == data[:]).all():
                                         self.not_matching[data_h5f_key] = (h5f[data_h5f_key][:], data)
                                     else:
                                         self.matching[data_h5f_key] = (h5f[data_h5f_key][:], data)
@@ -720,21 +724,25 @@ class Level0_Verifier:
                         obj_type = type(obj).__name__
                         if k == 'packet_counts':
                             h5f_key = f'/timestream/{bd}/frames/{i}/{k}'
-                            if not (h5f[h5f_key][:] == obj[:]).all():
+                            if not np.array_equal(h5f[h5f_key][:], obj[:], equal_nan=True):
+                                #if not (h5f[h5f_key][:] == obj[:]).all():
                                 self.not_matching[h5f_key] = (h5f[h5f_key], obj[:])                        #
                         elif k == 'data':
                             h5f_key = f'/timestream/{bd}/frames/{i}/{k}/times'
-                            if not (h5f[h5f_key][:] == obj.times[:]).all():
+                            if not np.array_equal(h5f[h5f_key][:], obj.times[:], equal_nan=True):
+                                #if not (h5f[h5f_key][:] == obj.times[:]).all():
                                 self.not_matching[h5f_key] = (h5f[h5f_key][:], obj.times[:])
                             #
                             h5f_key = f'/timestream/{bd}/frames/{i}/{k}/data'
-                            if not (h5f[h5f_key][:] == obj.data[:]).all():
+                            if not np.array_equal(h5f[h5f_key][:], obj.data[:], equal_nan=True):
+                                #if not (h5f[h5f_key][:] == obj.data[:]).all():
                                 self.not_matching[h5f_key] = (h5f[h5f_key][:], obj.data[:])
                             #
                             h5f_key = f'/timestream/{bd}/frames/{i}/{k}/names'
                             g3_arr = np.array(obj.names[:], dtype=object)
                             hdf5_arr = np.char.decode(h5f[h5f_key][:].astype('S'), 'utf-8')
-                            if not (g3_arr == hdf5_arr).all():
+                            if np.array_equal(g3_arr, hdf5_arr, equal_nan=True):
+                                #if not (g3_arr == hdf5_arr).all():
                                 self.not_matching[h5f_key] = (h5f[h5f_key][:], obj.names[:])
                         #
                         else:  # should be a scalar value in attrs
@@ -800,7 +808,8 @@ class Level0_Verifier:
                     npyf_file = os.path.split(npyf)[-1]
                     data = np.load(npyf)
                     h5f_key = f'/config/{bd}/combs/{npyf_file}'
-                    if not (h5f[h5f_key][:] == data[:]).all():
+                    if not np.array_equal(h5f[h5f_key][:], data[:], equal_nan=True):
+                        #if not (h5f[h5f_key][:] == data[:]).all():
                         self.not_matching[h5f_key] = (h5f[h5f_key][:], data[:])
                     #
         status = 0
@@ -829,7 +838,8 @@ class Level0_Verifier:
                     npyf_file = os.path.split(npyf)[-1]
                     data = np.load(npyf)
                     h5f_key = f'/targ/{bd}/{npyf_file}'
-                    if not (h5f[h5f_key][:] == data[:]).all():
+                    if not np.array_equal(h5f[h5f_key][:], data[:], equal_nan=True):
+                        #if not (h5f[h5f_key][:] == data[:]).all():
                         self.not_matching[h5f_key] = (h5f[h5f_key][:], data[:])
                     #
 
@@ -860,7 +870,8 @@ class Level0_Verifier:
                     npyf_file = os.path.split(npyf)[-1]
                     data = np.load(npyf)
                     h5f_key = f'/vna/{bd}/{npyf_file}'
-                    if not (h5f[h5f_key][:] == data[:]).all():
+                    if not np.array_equal(h5f[h5f_key][:], data[:], equal_nan=True):
+                        #if not (h5f[h5f_key][:] == data[:]).all():
                         self.not_matching[h5f_key] = (h5f[h5f_key][:], data[:])
                     #
         status = 0

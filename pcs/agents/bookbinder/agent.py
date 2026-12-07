@@ -1,5 +1,5 @@
 import h5py
-import hdf5plugin
+#import hdf5plugin
 import json
 import numpy as np
 import os
@@ -87,8 +87,8 @@ class BookbinderAgent:
         self.det_date = None
         self.sess_id = None
         self.obs_end_time = None
-        #self.compression = 'gzip'
-        self.compression = hdf5plugin.Bitshuffle(nelems=0, cname='lz4')
+        self.compression = 'gzip'
+        #self.compression = hdf5plugin.Bitshuffle(nelems=0, cname='lz4')
         self.compression_opts = None
         self.to_bind = 'all'
         self.boards_to_include = 'all'

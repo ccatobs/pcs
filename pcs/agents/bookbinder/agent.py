@@ -2,6 +2,7 @@ import h5py
 import json
 import numpy as np
 import os
+import shutil
 import tempfile
 import subprocess
 import glob
@@ -134,6 +135,11 @@ class BookbinderAgent:
             print(verify_status, verify_message)
             status = bind_status and verify_status
             message = bind_message + ' / ' + verify_message
+            os.listdir('local_hk_root', self.local_hk_root)
+            if os.path.isdir(non_empty_dir):
+                # This deletes the folder and everything inside it permanently
+                shutil.rmtree(self.local_hk_dtemp)
+                print(f"Directory '{self.local_hk_dtemp}' and all its contents removed.")
         return status, message
 
     def _bind_processing(self):
@@ -200,8 +206,8 @@ class BookbinderAgent:
         # (2) assign a new instance variable: self.local_hk_files with the local filenames
         # (3) rsync the mounted hk_files to the local tmp directory
         # (4) rework hk reading code to read from self.local_hk_files
-        dtemp = tempfile.mkdtemp()
-        self.local_hk_root = os.path.join(dtemp, 'hk')
+        self.local_hk_dtemp = tempfile.mkdtemp()
+        self.local_hk_root = os.path.join(self.local_hk_dtemp, 'hk')
         self.local_hk_files = [f.replace(self.hk_root, self.local_hk_root) for f in self.hk_files]
         relative_files_to_sync = [f.replace(self.hk_root, '') for f in self.hk_files]
         print(relative_files_to_sync)

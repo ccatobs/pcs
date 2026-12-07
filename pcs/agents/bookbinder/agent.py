@@ -137,7 +137,7 @@ class BookbinderAgent:
             message = bind_message + ' / ' + verify_message
             os.listdir(self.local_hk_dtemp)
             os.listdir(self.local_hk_root)
-            if os.path.isdir(non_empty_dir):
+            if os.path.isdir(self.local_hk_dtemp):
                 # This deletes the folder and everything inside it permanently
                 shutil.rmtree(self.local_hk_dtemp)
                 print(f"Directory '{self.local_hk_dtemp}' and all its contents removed.")

@@ -91,7 +91,7 @@ class BookbinderAgent:
         self.sess_id = None
         self.obs_end_time = None
         self.compression = 'gzip'
-        self.compression = hdf5plugin.Bitshuffle(nelems=0, cname='lz4')
+        #self.compression = hdf5plugin.Bitshuffle(nelems=0, cname='lz4')
         self.compression_opts = None
         self.to_bind = 'all'
         self.boards_to_include = 'all'
@@ -104,7 +104,8 @@ class BookbinderAgent:
     @ocs_agent.param('det_date', default='', type=str)
     @ocs_agent.param('sess_id', default='', type=str)
     @ocs_agent.param('obs_end_time', default='', type=str)
-    @ocs_agent.param('compression', default='gzip', type=str)
+    #@ocs_agent.param('compression', default='gzip', type=str)
+    @ocs_agent.param('compression', default='bitshuffle/lz4', type=str)
     @ocs_agent.param('output_root', default='', type=str)
     def add_to_queue(self, session, params):
         job_packet = dict(params)
@@ -135,7 +136,12 @@ class BookbinderAgent:
             self.det_date = job['det_date']
             self.sess_id = job['sess_id']
             self.obs_end_time = float(job['obs_end_time'])
-            self.compression = job['compression']
+            if job['compression'] == 'gzip':
+                self.compression = job['compression']
+            elif job['compression'] == 'bitshuffle/lz4':
+                self.compression = hdf5plugin.Bitshuffle(nelems=0, cname='lz4')
+            else:
+                self.compression = job['compression']
             self.hk_files = None
             self.det_dir = os.path.join(self.det_root, self.det_name, self.det_date, self.sess_id)
             self.det_time_start = int(self.sess_id)

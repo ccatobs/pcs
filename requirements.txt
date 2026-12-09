@@ -32,6 +32,7 @@ libusb
 
 # For OpsDB registration agent
 # fystplan @ git+ssh://git@github.com/ccatobs/fyst-scheduler.git@develop
+dynaconf
 
 # Docs
 # see docs/requirements.txt

@@ -17,10 +17,10 @@ the returned ``/path`` body satisfies every rule the Go TCS enforces in
 
 Plus the dispatch-core guards:
 
-- Velocity frame: ``plan_pong_scan``'s ``velocity`` is ON-SKY (tangent-plane)
-  deg/s, NOT mount-frame. The realised mount az velocity is ``~velocity /
-  cos(el)``, *larger* than the requested on-sky value (opposite of the
-  source/constant-el convention);
+- Speed frame: ``onsky_velocity`` is ON-SKY (tangent-plane) deg/s, NOT
+  mount-frame. The realised mount az velocity is ``~onsky_velocity /
+  cos(el)``, *larger* than the requested on-sky value (a mount-frame rate such
+  as constant-el's ``az_velocity`` is sent as given);
 - Hardware-dynamics escalation: a velocity/acceleration breach anywhere raises
   ``TrajectoryValidationError``;
 - Dispatch-delay: Pong takes ``start_time`` literally, so its resolved start
@@ -72,7 +72,7 @@ REPRESENTATIVE_PARAMS = dict(
     dec_center=-40.0,
     width=2.0,
     height=2.0,
-    velocity=0.5,  # ON-SKY deg/s (tangent-plane)
+    onsky_velocity=0.5,  # ON-SKY deg/s (tangent-plane)
     spacing=0.1,
     num_terms=4,
 )
@@ -181,20 +181,20 @@ def test_wrap_alignment_first_point_equals_encoder_az(built):
 
 
 def test_velocity_is_on_sky_not_mount_frame(built):
-    """Pong velocity is on-sky, so the realised mount az rate exceeds it.
+    """Pong's speed is on the sky, so the realised mount az rate exceeds it.
 
-    Unlike constant-el/source (mount-frame pass-through), ``plan_pong_scan``
-    takes an ON-SKY scan speed and maps it to the mount frame via the field
-    geometry: the realised azimuth-coordinate rate is ``~velocity / cos(el)``,
-    which at el~45 (cos ~0.71) inflates the requested 0.5 deg/s to ~0.7 deg/s.
-    The peak |az velocity| in the posted body must therefore be GREATER than the
-    requested on-sky velocity, the opposite of the source/constant-el frame.
+    Unlike a mount-frame rate (constant-el's ``az_velocity``, source's
+    ``az_speed``), ``plan_pong_scan`` takes an ON-SKY scan speed and maps it to
+    the mount frame via the field geometry: the realised azimuth-coordinate rate
+    is ``~onsky_velocity / cos(el)``, which at el~45 (cos ~0.71) inflates the
+    requested 0.5 deg/s to ~0.7 deg/s. The peak |az velocity| in the posted body
+    must therefore be GREATER than the requested on-sky speed.
     (A naive mount-frame pass-through would peak at ~0.5; this catches that
     regression.)
     """
     result, _ = built
     vaz = np.array([abs(p[3]) for p in result["payload"]["points"]])
-    assert vaz.max() > REPRESENTATIVE_PARAMS["velocity"] + 1e-3
+    assert vaz.max() > REPRESENTATIVE_PARAMS["onsky_velocity"] + 1e-3
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +211,7 @@ def test_too_fast_velocity_escalates_h3(site):
     and the rest only as it uploads them, where a breach ends the track mid-scan).
     Date-stable fixed ``now``.
     """
-    fast = dict(REPRESENTATIVE_PARAMS, velocity=4.0, spacing=0.5)
+    fast = dict(REPRESENTATIVE_PARAMS, onsky_velocity=4.0, spacing=0.5)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with pytest.raises(TrajectoryValidationError, match=r"velocity|acceleration"):

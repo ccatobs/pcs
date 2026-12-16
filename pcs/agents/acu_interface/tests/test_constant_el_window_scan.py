@@ -7,6 +7,7 @@ tests drive the real planner, recording its calls where they need them.
 ocs-free: imports ``trajectory.py`` only.
 """
 
+import math
 import warnings
 
 import numpy as np
@@ -38,7 +39,7 @@ SURVEY_ROW = dict(
     az_min=26.0,
     az_max=154.0,
     elevation=50.0,
-    velocity=0.8,
+    az_velocity=0.8,
     duration=1300.0,
     az_accel=0.8,
     timestep=0.2,
@@ -87,7 +88,7 @@ def _build(scan_params, site, *, now=FIXED_NOW, scheduled_t0_unix=None):
 
 
 def _leg_sec():
-    return (SURVEY_ROW["az_max"] - SURVEY_ROW["az_min"]) / SURVEY_ROW["velocity"]
+    return (SURVEY_ROW["az_max"] - SURVEY_ROW["az_min"]) / SURVEY_ROW["az_velocity"]
 
 
 def test_a_survey_row_without_a_field_sweeps_its_window(site, planner_calls):
@@ -95,7 +96,7 @@ def test_a_survey_row_without_a_field_sweeps_its_window(site, planner_calls):
     payload = result["payload"]
     points = np.asarray(payload["points"])
     # The library's turnaround overshoots each end by 5 v^2 / (8 a) and lasts 2 v / a.
-    overshoot = 5.0 * SURVEY_ROW["velocity"] ** 2 / (8.0 * SURVEY_ROW["az_accel"])
+    overshoot = 5.0 * SURVEY_ROW["az_velocity"] ** 2 / (8.0 * SURVEY_ROW["az_accel"])
 
     assert points[:, 1].min() >= SURVEY_ROW["az_min"] - overshoot - 1e-9
     assert points[:, 1].max() <= SURVEY_ROW["az_max"] + overshoot + 1e-9
@@ -110,7 +111,7 @@ def test_a_survey_row_without_a_field_sweeps_its_window(site, planner_calls):
     timestep = call["kwargs"]["timestep"]
     length = points[-1][0] - points[0][0]
     assert abs(length - block.duration) <= timestep
-    turnaround = 2.0 * SURVEY_ROW["velocity"] / SURVEY_ROW["az_accel"]
+    turnaround = 2.0 * SURVEY_ROW["az_velocity"] / SURVEY_ROW["az_accel"]
     assert abs(block.duration - SURVEY_ROW["duration"]) <= _leg_sec() + turnaround
 
 
@@ -128,7 +129,8 @@ def test_the_window_form_forwards_the_window_and_its_defaults(site, planner_call
     assert kwargs["az_window"] == (SURVEY_ROW["az_min"], SURVEY_ROW["az_max"])
     assert kwargs["duration"] == SURVEY_ROW["duration"]
     assert kwargs["elevation"] == SURVEY_ROW["elevation"]
-    assert kwargs["velocity"] == SURVEY_ROW["velocity"]
+    assert kwargs["az_velocity"] == SURVEY_ROW["az_velocity"]
+    assert kwargs["onsky_velocity"] is None
     assert kwargs["az_accel"] == SURVEY_ROW["az_accel"]
     assert kwargs["timestep"] == SURVEY_ROW["timestep"]
     assert kwargs["az_padding"] == 0.0
@@ -152,7 +154,27 @@ def test_a_duration_shorter_than_one_leg_is_refused(site, planner_calls):
         _build(dict(SURVEY_ROW, duration=12), site)
     assert "duration 12 s" in str(excinfo.value)
     assert f"({_leg_sec():.1f} s)" in str(excinfo.value)
-    assert planner_calls == []
+
+
+def test_an_onsky_speed_is_forwarded_unchanged(site, planner_calls):
+    row = dict(SURVEY_ROW, onsky_velocity=0.5)
+    del row["az_velocity"]
+    _build(row, site)
+    (call,) = planner_calls
+    assert call["kwargs"]["onsky_velocity"] == 0.5
+    assert call["kwargs"]["az_velocity"] is None
+
+
+def test_a_short_duration_is_timed_at_the_rate_built_from_an_onsky_speed(site):
+    """The leg is the window over the azimuth rate the planner converted the speed to."""
+    onsky = 0.5
+    row = dict(SURVEY_ROW, onsky_velocity=onsky, duration=12)
+    del row["az_velocity"]
+    with pytest.raises(ValueError, match="shorter than one leg") as excinfo:
+        _build(row, site)
+    window = SURVEY_ROW["az_max"] - SURVEY_ROW["az_min"]
+    leg = window * math.cos(math.radians(SURVEY_ROW["elevation"])) / onsky
+    assert f"({leg:.1f} s)" in str(excinfo.value)
 
 
 def test_a_duration_of_exactly_one_leg_builds(site, planner_calls):
@@ -162,7 +184,7 @@ def test_a_duration_of_exactly_one_leg_builds(site, planner_calls):
 
 
 #: A 40 deg window swept at 1 deg/s: one leg is 40 s.
-ONE_LEG_ROW = dict(elevation=50.0, velocity=1.0, duration=40.0, az_accel=1.0, timestep=0.2)
+ONE_LEG_ROW = dict(elevation=50.0, az_velocity=1.0, duration=40.0, az_accel=1.0, timestep=0.2)
 ONE_LEG_WIDTH = 40.0
 
 
@@ -176,7 +198,7 @@ def test_a_duration_of_one_leg_builds_however_the_width_rounds(site, planner_cal
             "under": width < ONE_LEG_WIDTH}[rounds]
     _build(dict(ONE_LEG_ROW, az_min=az_min, az_max=az_min + ONE_LEG_WIDTH), site)
     (call,) = planner_calls
-    turnaround = 2.0 * ONE_LEG_ROW["velocity"] / ONE_LEG_ROW["az_accel"]
+    turnaround = 2.0 * ONE_LEG_ROW["az_velocity"] / ONE_LEG_ROW["az_accel"]
     assert call["block"].duration <= ONE_LEG_ROW["duration"] + turnaround
 
 
@@ -184,7 +206,6 @@ def test_a_duration_just_short_of_one_leg_is_still_refused(site, planner_calls):
     short = ONE_LEG_ROW["duration"] * (1.0 - 1e-6)
     with pytest.raises(ValueError, match="shorter than one leg"):
         _build(dict(ONE_LEG_ROW, az_min=20.0, az_max=20.0 + ONE_LEG_WIDTH, duration=short), site)
-    assert planner_calls == []
 
 
 def test_all_four_field_keys_are_forwarded_as_a_field_region(site, planner_calls):
@@ -256,7 +277,7 @@ def _sun_window():
         az_min=sun_az - SUN_WINDOW_HALF_WIDTH,
         az_max=sun_az + SUN_WINDOW_HALF_WIDTH,
         elevation=sun_el,
-        velocity=1.0,
+        az_velocity=1.0,
         duration=600.0,
         az_accel=1.0,
     )

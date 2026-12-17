@@ -16,9 +16,11 @@ encoder slew target to reach the trajectory's start.
 Four typed tasks share this core, one ocs-free ``build_*_payload`` each
 (:func:`build_constant_el_payload`, :func:`build_source_payload`,
 :func:`build_pong_payload`, :func:`build_daisy_payload`). They differ only in
-which planner they call and which velocity frame it expects: constant-el and
-source take MOUNT-frame azimuth-coordinate deg/s (``cos(el)`` already applied
-upstream, never re-applied); pong and daisy take ON-SKY deg/s.
+which planner they call and which speed key it takes, each key named for its
+frame and passed to the planner unchanged: constant-el takes ``onsky_velocity``
+(on-sky deg/s, converted by the planner at the scan's elevation) or
+``az_velocity`` (the mount's azimuth rate), source ``az_speed`` (mount frame),
+pong and daisy ``onsky_velocity``.
 
 Shared across all four: the dispatch-window helpers (:func:`floor_dispatch_start`
 buffer floor, :func:`enforce_dispatch_delay` too-far-out guard,
@@ -65,15 +67,14 @@ from fyst_trajectories.trajectory_utils import to_path_payload, validate_traject
 
 from pcs.agents.acu_interface.aculib import SCAN_DISPATCH_BUFFER_SEC
 
-#: Go TCS *hardware* acceleration ceilings (deg/s^2), NOT the conservative site
-#: limits in fyst_trajectories.site (az 1.5, el 0.75 at v0.14.0); the dispatch
-#: accel guard checks hardware so nominal scans pass.
+#: Go TCS *hardware* acceleration ceilings (deg/s^2), which the dispatch accel
+#: guard checks.
 TCS_AZ_MAX_ACCELERATION: float = 6.0  # azimuthAccelMax at TCS b7bbbf9
 TCS_EL_MAX_ACCELERATION: float = 1.5  # elevationAccelMax at TCS b7bbbf9
 
 #: Go TCS *hardware* velocity ceilings (deg/s), the quantity ``checkAzEl``
 #: actually enforces (strict ``> max``); :func:`_escalate_hardware_dynamics`
-#: says why it checks against these, not the site limits.
+#: says why it checks against these, not the library's warnings.
 TCS_AZ_MAX_VELOCITY: float = 3.0  # azimuthSpeedMax at TCS b7bbbf9
 TCS_EL_MAX_VELOCITY: float = 1.5  # elevationSpeedMax at TCS b7bbbf9
 
@@ -460,12 +461,14 @@ def _escalate_velocity_warning(caught, scan_label: str) -> None:
 
     Used by :func:`build_constant_el_payload` only. ``validate_trajectory`` only
     *warns* on a velocity breach, but velocity is the quantity the Go TCS
-    ``checkAzEl`` enforces, so a breach must abort BEFORE the POST. Safe for a CE
-    scan: its elevation is held fixed (el_vel == 0) and the site az-velocity limit
-    (3.0) equals the Go TCS hardware az ceiling, so the library warning fires at
-    exactly the Go TCS contract. Pong and daisy, whose site el-velocity limit is
-    tighter than hardware, and source use :func:`_escalate_hardware_dynamics`
-    instead. ``caught`` is the warnings list captured around
+    ``checkAzEl`` enforces, so a breach must abort BEFORE the POST. Enough for a
+    CE scan: the agent's site (``get_fyst_site``) has the Go TCS velocity ceilings
+    (az 3.0, el 1.5 deg/s), so the library warning fires at them, and the scan's
+    one acceleration, its quintic turnaround, is checked by
+    :func:`_escalate_quintic_accel`. Pong and daisy, which accelerate along the
+    whole path, use :func:`_escalate_hardware_dynamics`, which checks acceleration
+    as well; source uses it for velocity beside :func:`_escalate_quintic_accel`.
+    ``caught`` is the warnings list captured around
     ``validate_trajectory``; raises :class:`TrajectoryValidationError` on any
     :class:`VelocityLimitWarning`.
     """
@@ -708,25 +711,24 @@ def az_scan_sun_breach(
 def _escalate_hardware_dynamics(traj, scan_label: str) -> None:
     """Escalate a Go-TCS *hardware* velocity / acceleration breach.
 
-    Used by :func:`build_pong_payload` and :func:`build_daisy_payload`, where
-    elevation MOVES, and by :func:`build_source_payload`, whose az velocity varies
-    across the drifted legs. Computes realised az/el velocity + acceleration via
-    ``np.gradient`` over the WHOLE trajectory, takes each peak velocity as the
+    Used by :func:`build_pong_payload`, :func:`build_daisy_payload` and
+    :func:`build_source_payload`. Computes realised az/el velocity + acceleration
+    via ``np.gradient`` over the WHOLE trajectory, takes each peak velocity as the
     larger of that and the ``az_vel`` / ``el_vel`` columns the Go TCS tests, and
     raises :class:`TrajectoryValidationError` if any exceeds the Go TCS *hardware*
-    ceiling. Three reasons it does NOT just escalate the library
-    ``validate_trajectory_dynamics`` warnings:
+    ceiling. How it differs from the other two checks:
 
-    1. Velocity: the library warns at the *site* limits, whose el value (1.0
-       deg/s) is TIGHTER than the hardware ceiling (1.5); escalating it would
-       reject an el rate in (1.0, 1.5] the Go TCS would accept.
-    2. Acceleration: ``checkAzEl`` does not check acceleration at all, and
-       nominal pong turnarounds exceed the site accel limits (see
-       :data:`TCS_AZ_MAX_ACCELERATION`) while sitting inside hardware.
-    3. Whole-trajectory: the Go TCS checks the first 100 points before accepting
-       a path (``pathCmd.Check`` at TCS ``b7bbbf9``) and the rest only as it
-       uploads them (``UploadScanPattern``), where a breach ends the track
-       mid-scan, so the agent enforces the ceiling everywhere before the POST.
+    1. The library: ``validate_trajectory_dynamics`` only warns, at the limits of
+       the ``Site`` given; the writer ``to_path_payload``, called after this
+       check, refuses a trajectory over the Go TCS limits with
+       ``TrajectoryDynamicsError``. This check compares strictly, with azimuth
+       unwrapped; the library lets a speed exceed its limit by up to 1e-9 of it
+       and takes azimuth as given, so a 360 deg jump between samples, which this
+       check unwraps, still meets the writer's refusal.
+    2. The Go TCS: it checks the first 100 points before accepting a path
+       (``pathCmd.Check`` at TCS ``b7bbbf9``) and the rest only as it uploads
+       them (``UploadScanPattern``), where a breach ends the track mid-scan; and
+       ``checkAzEl`` does not check acceleration at all.
 
     ``np.gradient`` resolves the smooth pong and daisy turnarounds at the 0.1 s
     timestep but under-resolves the short quintic turnaround of constant-el and
@@ -845,12 +847,24 @@ _SOURCE_SCAN_POINTING_USE = (
     "the key of the three field scans"
 )
 
+#: What a pong or daisy scan given another speed key is told to send instead.
+_ONSKY_SPEED_USE = "its speed is onsky_velocity, in deg/s on the sky"
 
-def _refuse_misplaced_pointing_key(value, *, key: str, scan: str, use: str) -> None:
-    """Refuse the pointing key of another scan type before any motion.
+#: What a constant-elevation scan given ``velocity`` is told to send instead.
+_CONSTANT_EL_SPEED_USE = (
+    "its speed is onsky_velocity, in deg/s on the sky, or az_velocity, the mount's "
+    "azimuth rate in deg/s, which is what velocity was"
+)
 
-    Named only as ignored, the key would let the scan run aimed where the caller
-    did not ask.
+
+def _refuse_misplaced_key(value, *, key: str, scan: str, use: str) -> None:
+    """Refuse a pointing or speed key the scan does not take, before any motion.
+
+    Merely warned of as ignored, a pointing key would let the scan run aimed
+    where the caller did not ask; a speed key the scan does not take
+    (``velocity``, which names no frame, or the other frame's key) would be
+    dropped, and the scan would run at the speed given beside it or fail with an
+    error that does not name it.
     """
     if value is not None:
         raise ValueError(f"{scan} does not take {key}, got {value!r}: {use}.")
@@ -877,8 +891,8 @@ def build_constant_el_payload(
     2. Builds the trajectory via
        :func:`fyst_trajectories.planning.plan_constant_el_scan`, in its field
        form or in its window form (selected by ``az_min`` and ``az_max``). The scan's
-       ``velocity`` is passed straight through as mount-frame
-       azimuth-coordinate deg/s (*not* scaled by ``cos(el)``).
+       speed key, ``onsky_velocity`` or ``az_velocity``, is passed through
+       unchanged.
     3. Picks a sun-safe encoder ``(az, el)`` to slew to via
        :func:`fyst_trajectories.dispatch.choose_encoder_solution`, current-
        position-aware and safe over the whole pre-scan dwell.
@@ -896,9 +910,12 @@ def build_constant_el_payload(
         Constant-elevation scan spec in one of two forms, selected by the
         azimuth window: ``az_min`` and ``az_max`` both given select the window
         form, neither the field form, and one alone is refused. Both forms
-        require ``elevation`` (deg) and ``velocity`` (deg/s, mount-frame
-        azimuth-coordinate, sent to the ACU as-is, NOT cos(el)-scaled) and take
-        ``az_accel`` (default 1.0) and ``timestep`` (default 0.1).
+        require ``elevation`` (deg) and exactly one of ``onsky_velocity``
+        (deg/s on the sky, converted by the planner to the azimuth rate
+        ``onsky_velocity / cos(elevation)``) and ``az_velocity`` (the mount's
+        azimuth rate in deg/s, sent as given), and take ``az_accel`` (the mount's
+        azimuth acceleration in deg/s^2 with either speed key, default 1.0) and
+        ``timestep`` (default 0.1). ``velocity`` is refused.
 
         Field form, modeled on
         :func:`~fyst_trajectories.planning.plan_constant_el_scan`: required
@@ -915,7 +932,7 @@ def build_constant_el_payload(
         sweeps ``az_min`` to ``az_max`` (deg, ``az_max > az_min``; a window
         across azimuth 0/360 is written unwrapped) for ``duration`` (required,
         in SECONDS, rounded by the planner to whole legs, and refused when
-        shorter than one leg, ``(az_max - az_min) / velocity``) from the
+        shorter than one leg, ``az_max - az_min`` over the azimuth rate) from the
         floored start, taken literally. The pair is the planner's
         ``az_window``, so a non-numeric ``az_min`` or ``az_max`` is refused as
         its ``az_window[0]`` or ``az_window[1]``. Optional: ``az_padding`` (default 0.0) and the
@@ -974,7 +991,9 @@ def build_constant_el_payload(
         If a ``scan_params`` value is malformed (from the planner), ``az_min`` or
         ``az_max`` is given alone, the window form lacks ``duration``, has one
         shorter than a leg, carries ``lsa_window`` or carries only some field keys,
-        ``module`` is empty, or ``footprint`` is given.
+        ``module`` is empty, or ``footprint`` or ``velocity`` is given; from the
+        planner, if neither or both of ``onsky_velocity`` and ``az_velocity``
+        are given.
     TypeError
         If ``module`` is neither a str nor a sequence.
     PointingError
@@ -994,15 +1013,18 @@ def build_constant_el_payload(
         If the resolved ``start_time`` is more than ``max_dispatch_delay_sec``
         after ``now_unix``.
     """
-    _refuse_misplaced_pointing_key(
+    _refuse_misplaced_key(
         scan_params.get("footprint"), key="footprint", scan="constant_el_scan",
         use=_FIELD_SCAN_POINTING_USE,
+    )
+    _refuse_misplaced_key(
+        scan_params.get("velocity"), key="velocity", scan="constant_el_scan",
+        use=_CONSTANT_EL_SPEED_USE,
     )
     detector_offset = tracking_offset(scan_params.get("module"))
     actual_t0 = floor_dispatch_start(scheduled_t0_unix, now_unix)
 
-    # Build the trajectory. Velocity passes straight through as mount-frame
-    # azimuth-coordinate deg/s (no cos(el) scaling).
+    # Build the trajectory.
     az_min = scan_params.get("az_min")
     az_max = scan_params.get("az_max")
     if (az_min is None) != (az_max is None):
@@ -1012,7 +1034,6 @@ def build_constant_el_payload(
         )
     if az_min is not None:
         scan_label = "Constant-el window"
-        velocity = scan_params["velocity"]
         duration = scan_params.get("duration")
         if duration is None:
             raise ValueError(
@@ -1039,23 +1060,12 @@ def build_constant_el_payload(
                 "constant_el_scan window form: ra_center, dec_center, width and height go "
                 f"all together or not at all; got only {', '.join(given)}."
             )
-        # The planner rounds a duration under one leg up to one leg, so a duration
-        # given in hours would run a single leg without a word.
-        try:
-            leg_sec = (float(az_max) - float(az_min)) / float(velocity)
-            too_short = 0.0 < float(duration) < leg_sec * (1.0 - ONE_LEG_RELATIVE_TOLERANCE)
-        except (TypeError, ValueError, ZeroDivisionError):
-            too_short = False  # the planner refuses a malformed value by name
-        if too_short:
-            raise ValueError(
-                f"constant_el_scan window form: duration {float(duration):g} s is shorter "
-                f"than one leg of the window ({leg_sec:.1f} s); duration is in seconds."
-            )
         block = plan_constant_el_scan(
             FieldRegion(**field_values) if given else None,
             az_window=(az_min, az_max),
             elevation=scan_params["elevation"],
-            velocity=velocity,
+            onsky_velocity=scan_params.get("onsky_velocity"),
+            az_velocity=scan_params.get("az_velocity"),
             duration=duration,
             site=site,
             start_time=actual_t0,
@@ -1064,6 +1074,15 @@ def build_constant_el_payload(
             detector_offset=detector_offset,
             az_padding=scan_params.get("az_padding", 0.0),
         )
+        # The planner rounds a duration under one leg up to one leg, so a duration
+        # given in hours would run a single leg without a word. Checked after the
+        # planner, which refuses a malformed value by name and gives the azimuth rate.
+        leg_sec = (float(az_max) - float(az_min)) / block.computed_params["az_velocity"]
+        if float(duration) < leg_sec * (1.0 - ONE_LEG_RELATIVE_TOLERANCE):
+            raise ValueError(
+                f"constant_el_scan window form: duration {float(duration):g} s is shorter "
+                f"than one leg of the window ({leg_sec:.1f} s); duration is in seconds."
+            )
         context = (
             f"constant-el window scan (az {az_min} to {az_max}, "
             f"el={scan_params['elevation']})"
@@ -1080,7 +1099,8 @@ def build_constant_el_payload(
         block = plan_constant_el_scan(
             field=field,
             elevation=scan_params["elevation"],
-            velocity=scan_params["velocity"],
+            onsky_velocity=scan_params.get("onsky_velocity"),
+            az_velocity=scan_params.get("az_velocity"),
             site=site,
             start_time=actual_t0,
             # plan_constant_el_scan rejects rising together with lsa_window.
@@ -1199,8 +1219,8 @@ def build_source_payload(
     per-leg speed (``scan_params["az_speed"]`` when given, else derived) in
     MOUNT-frame azimuth-coordinate deg/s; ``cos(el)`` is already implicit in the
     elevation-fixed azimuth track and is NOT re-applied (the solved drift
-    ``v_az`` is likewise a mount-frame rate). So like constant-el (unlike
-    pong/daisy), the commanded az velocity is mount-frame.
+    ``v_az`` is likewise a mount-frame rate). So ``az_speed`` is in the frame of
+    constant-el's ``az_velocity``, not of ``onsky_velocity``.
 
     Parameters
     ----------
@@ -1268,7 +1288,7 @@ def build_source_payload(
     DispatchDelayError
         If the resolved start is more than ``max_dispatch_delay_sec`` out.
     """
-    _refuse_misplaced_pointing_key(
+    _refuse_misplaced_key(
         scan_params.get("module"), key="module", scan="source_scan",
         use=_SOURCE_SCAN_POINTING_USE,
     )
@@ -1415,11 +1435,10 @@ def build_pong_payload(
     too-far-out guard, sun-safe slew + wrap align, validate + hardware-dynamics
     escalation, assemble).
 
-    Velocity frame: ``plan_pong_scan``'s ``velocity`` is ON-SKY (tangent-plane /
-    sky-offset) deg/s, a DIFFERENT frame from constant-el/source. The planner
-    maps it to az/el via the field's instantaneous geometry, so the realised
-    mount-frame az velocity is ``~velocity / cos(el)`` and is NOT caller-scaled;
-    pass the astronomer's on-sky scan speed directly. The hardware-ceiling
+    Speed frame: ``onsky_velocity`` is the ON-SKY (tangent-plane / sky-offset)
+    speed in deg/s, passed to ``plan_pong_scan`` unchanged. The planner maps it
+    to az/el via the field's instantaneous geometry, so the realised mount-frame
+    az velocity is ``~onsky_velocity / cos(el)``. The hardware-ceiling
     escalation below checks the realised mount-frame dynamics.
 
     Parameters
@@ -1427,8 +1446,8 @@ def build_pong_payload(
     scan_params : dict
         Pong spec, modeled on :func:`~fyst_trajectories.planning.plan_pong_scan`.
         Required: ``ra_center``, ``dec_center``, ``width``, ``height`` (deg, the
-        :class:`~fyst_trajectories.planning.FieldRegion`); ``velocity`` (ON-SKY
-        deg/s), ``spacing`` (deg), ``num_terms`` (int). Optional (defaults match
+        :class:`~fyst_trajectories.planning.FieldRegion`); ``onsky_velocity``
+        (deg/s), ``spacing`` (deg), ``num_terms`` (int). Optional (defaults match
         the planner): ``angle``, ``n_cycles``, ``timestep``, and ``module``: a
         Prime-Cam bay name such as ``"IM5"``, or several as a list or one
         comma-separated string, whose mean position is the tracking centre. The
@@ -1465,7 +1484,7 @@ def build_pong_payload(
         If a required key is missing, or ``module`` names no bay.
     ValueError
         If ``n_cycles < 1`` (from ``plan_pong_scan``), ``module`` is empty, or
-        ``footprint`` is given.
+        ``footprint``, ``velocity`` or ``az_velocity`` is given.
     TypeError
         If ``module`` is neither a str nor a sequence.
     TargetNotObservableError, AzimuthBoundsError, ElevationBoundsError
@@ -1481,16 +1500,21 @@ def build_pong_payload(
     DispatchDelayError
         If the resolved start is more than ``max_dispatch_delay_sec`` out.
     """
-    _refuse_misplaced_pointing_key(
+    _refuse_misplaced_key(
         scan_params.get("footprint"), key="footprint", scan="pong_scan",
         use=_FIELD_SCAN_POINTING_USE,
+    )
+    _refuse_misplaced_key(
+        scan_params.get("velocity"), key="velocity", scan="pong_scan", use=_ONSKY_SPEED_USE,
+    )
+    _refuse_misplaced_key(
+        scan_params.get("az_velocity"), key="az_velocity", scan="pong_scan",
+        use=_ONSKY_SPEED_USE,
     )
     detector_offset = tracking_offset(scan_params.get("module"))
     actual_t0 = floor_dispatch_start(scheduled_t0_unix, now_unix)
 
-    # Build the Pong trajectory. velocity is on-sky deg/s, a different frame from
-    # constant-el/source; passed straight to the planner, which maps it to the
-    # mount frame via the field geometry.
+    # Build the Pong trajectory.
     field = FieldRegion(
         ra_center=scan_params["ra_center"],
         dec_center=scan_params["dec_center"],
@@ -1499,7 +1523,7 @@ def build_pong_payload(
     )
     block = plan_pong_scan(
         field=field,
-        velocity=scan_params["velocity"],
+        onsky_velocity=scan_params["onsky_velocity"],
         spacing=scan_params["spacing"],
         num_terms=scan_params["num_terms"],
         site=site,
@@ -1535,8 +1559,7 @@ def build_pong_payload(
     )
 
     # Validate position over the whole trajectory + escalate a Go TCS hardware
-    # velocity or acceleration breach. El moves in a Pong, so the hardware ceiling,
-    # not the tighter site-limit library warning, is the Go TCS contract.
+    # velocity or acceleration breach; see _escalate_hardware_dynamics.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         validate_trajectory(traj, site=site)  # may raise Azimuth/ElevationBoundsError
@@ -1567,19 +1590,18 @@ def build_daisy_payload(
     too-far-out guard, sun-safe slew + wrap align, validate + hardware-dynamics
     escalation, assemble).
 
-    Velocity frame: ``plan_daisy_scan``'s ``velocity`` is ON-SKY (tangent-plane /
-    sky-offset) deg/s, the SAME frame as Pong, DIFFERENT from constant-el/source.
-    Pass the astronomer's on-sky scan speed directly; the planner maps it to the
-    mount frame. The hardware-ceiling escalation below checks the realised
-    mount-frame dynamics.
+    Speed frame: ``onsky_velocity`` is the ON-SKY (tangent-plane / sky-offset)
+    speed in deg/s, as for Pong, passed to ``plan_daisy_scan`` unchanged; the
+    planner maps it to the mount frame. The hardware-ceiling escalation below
+    checks the realised mount-frame dynamics.
 
     Parameters
     ----------
     scan_params : dict
         Daisy spec, modeled on
         :func:`~fyst_trajectories.planning.plan_daisy_scan`. Required: ``ra``,
-        ``dec`` (deg, source centre); ``radius`` (deg), ``velocity`` (ON-SKY
-        deg/s), ``turn_radius`` (deg), ``avoidance_radius`` (deg >= 0),
+        ``dec`` (deg, source centre); ``radius`` (deg), ``onsky_velocity``
+        (deg/s), ``turn_radius`` (deg), ``avoidance_radius`` (deg >= 0),
         ``start_acceleration`` (deg/s^2), ``duration`` (s). Optional (defaults
         match the planner): ``y_offset``, ``timestep``, and ``module``: a
         Prime-Cam bay name such as ``"IM5"``, or several as a list or one
@@ -1617,7 +1639,8 @@ def build_daisy_payload(
         If a required key is missing, or ``module`` names no bay.
     ValueError
         If a ``scan_params`` value is malformed (from ``plan_daisy_scan``),
-        ``module`` is empty, or ``footprint`` is given.
+        ``module`` is empty, or ``footprint``, ``velocity`` or ``az_velocity`` is
+        given.
     TypeError
         If ``module`` is neither a str nor a sequence.
     TargetNotObservableError, AzimuthBoundsError, ElevationBoundsError
@@ -1633,21 +1656,26 @@ def build_daisy_payload(
     DispatchDelayError
         If the resolved start is more than ``max_dispatch_delay_sec`` out.
     """
-    _refuse_misplaced_pointing_key(
+    _refuse_misplaced_key(
         scan_params.get("footprint"), key="footprint", scan="daisy_scan",
         use=_FIELD_SCAN_POINTING_USE,
+    )
+    _refuse_misplaced_key(
+        scan_params.get("velocity"), key="velocity", scan="daisy_scan", use=_ONSKY_SPEED_USE,
+    )
+    _refuse_misplaced_key(
+        scan_params.get("az_velocity"), key="az_velocity", scan="daisy_scan",
+        use=_ONSKY_SPEED_USE,
     )
     detector_offset = tracking_offset(scan_params.get("module"))
     actual_t0 = floor_dispatch_start(scheduled_t0_unix, now_unix)
 
-    # Build the Daisy trajectory. velocity is on-sky deg/s, same frame as Pong,
-    # different from constant-el/source; passed straight to the planner, which
-    # maps it to the mount frame.
+    # Build the Daisy trajectory.
     block = plan_daisy_scan(
         ra=scan_params["ra"],
         dec=scan_params["dec"],
         radius=scan_params["radius"],
-        velocity=scan_params["velocity"],
+        onsky_velocity=scan_params["onsky_velocity"],
         turn_radius=scan_params["turn_radius"],
         avoidance_radius=scan_params["avoidance_radius"],
         start_acceleration=scan_params["start_acceleration"],
@@ -1682,8 +1710,7 @@ def build_daisy_payload(
     )
 
     # Validate position over the whole trajectory + escalate a Go TCS hardware
-    # velocity or acceleration breach. El moves in a Daisy, so the hardware ceiling,
-    # not the tighter site-limit library warning, is the Go TCS contract.
+    # velocity or acceleration breach; see _escalate_hardware_dynamics.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         validate_trajectory(traj, site=site)  # may raise Azimuth/ElevationBoundsError
@@ -1805,16 +1832,18 @@ def tcs_response_reason(response) -> str:
 #: a key the chosen form does not use is named too (see
 #: :data:`CONSTANT_EL_UNUSED_IN_WINDOW_FORM`, :data:`CONSTANT_EL_UNUSED_IN_FIELD_FORM`).
 #: ``source_scan`` also admits ``pass_index`` and ``n_passes``, bookkeeping keys of
-#: the library's planet-pass dispatch dict. A scan's set includes the other scans'
-#: pointing key (``module`` or ``footprint``), which its builder reads to refuse
-#: it. ``tests/test_scan_param_keys.py`` holds each set equal to the keys its
+#: the library's planet-pass dispatch dict. A scan's set also holds the keys its
+#: builder reads only to refuse: the other scans' pointing key (``module`` or
+#: ``footprint``) and, for the three field scans, ``velocity`` (and
+#: ``az_velocity`` for pong and daisy).
+#: ``tests/test_scan_param_keys.py`` holds each set equal to the keys its
 #: builder's source reads.
 SCAN_PARAM_KEYS: dict[str, frozenset[str]] = {
     "constant_el_scan": frozenset({
-        "ra_center", "dec_center", "width", "height", "elevation", "velocity",
-        "lsa_window", "rising", "angle", "az_accel", "timestep", "az_padding",
-        "max_search_hours", "step_seconds", "az_min", "az_max", "duration",
-        "module", "footprint",
+        "ra_center", "dec_center", "width", "height", "elevation", "onsky_velocity",
+        "az_velocity", "lsa_window", "rising", "angle", "az_accel", "timestep",
+        "az_padding", "max_search_hours", "step_seconds", "az_min", "az_max",
+        "duration", "module", "footprint", "velocity",
     }),
     "source_scan": frozenset({
         "body", "ra", "dec", "pm_ra", "pm_dec", "ref_epoch", "footprint",
@@ -1824,12 +1853,14 @@ SCAN_PARAM_KEYS: dict[str, frozenset[str]] = {
         "pass_index", "n_passes", "module",
     }),
     "pong_scan": frozenset({
-        "ra_center", "dec_center", "width", "height", "velocity", "spacing",
+        "ra_center", "dec_center", "width", "height", "onsky_velocity", "spacing",
         "num_terms", "timestep", "angle", "n_cycles", "module", "footprint",
+        "velocity", "az_velocity",
     }),
     "daisy_scan": frozenset({
-        "ra", "dec", "radius", "velocity", "turn_radius", "avoidance_radius",
+        "ra", "dec", "radius", "onsky_velocity", "turn_radius", "avoidance_radius",
         "start_acceleration", "timestep", "duration", "y_offset", "module", "footprint",
+        "velocity", "az_velocity",
     }),
 }
 

@@ -17,8 +17,8 @@ the returned ``/path`` body satisfies every rule the Go TCS enforces in
 
 Plus the dispatch-core guards:
 
-- velocity frame: ``plan_daisy_scan``'s ``velocity`` is ON-SKY (tangent-plane)
-  deg/s, the SAME frame as Pong, DIFFERENT from constant-el/source;
+- speed frame: ``onsky_velocity`` is ON-SKY (tangent-plane) deg/s, as for
+  Pong, NOT a mount-frame rate;
 - hardware-dynamics escalation: a velocity/acceleration breach anywhere raises
   ``TrajectoryValidationError`` (a high-velocity / tight-turn Daisy drives accel
   over the hardware ceiling);
@@ -70,7 +70,7 @@ REPRESENTATIVE_PARAMS = dict(
     ra=80.0,
     dec=-40.0,
     radius=0.5,
-    velocity=0.3,  # ON-SKY deg/s (tangent-plane)
+    onsky_velocity=0.3,  # ON-SKY deg/s (tangent-plane)
     turn_radius=0.2,
     avoidance_radius=0.0,
     start_acceleration=0.5,
@@ -175,15 +175,15 @@ def test_wrap_alignment_first_point_equals_encoder_az(built):
 
 
 # ---------------------------------------------------------------------------
-# ON-SKY velocity (same frame as Pong, not the mount-frame source/CE one).
+# ON-SKY speed (same frame as Pong, not a mount-frame rate).
 # ---------------------------------------------------------------------------
 
 
 def test_velocity_is_on_sky_frame(built):
-    """Daisy velocity is on-sky; the realised mount dynamics derive from it.
+    """Daisy's speed is on the sky; the realised mount dynamics derive from it.
 
-    Like Pong (and unlike constant-el/source), ``plan_daisy_scan`` takes an
-    ON-SKY scan speed and maps it to the mount frame. The realised mount-frame
+    Like Pong, ``plan_daisy_scan`` takes an ON-SKY scan speed, not a mount-frame
+    rate, and maps it to the mount frame. The realised mount-frame
     az/el velocities are bounded by the Go TCS ceilings (asserted in the
     contract test); here we simply confirm the petal moves on BOTH axes (an
     on-sky Daisy sweeps az and el together), which a degenerate mount-frame
@@ -204,14 +204,14 @@ def test_velocity_is_on_sky_frame(built):
 def test_too_aggressive_daisy_escalates_h3(site):
     """A high-velocity / tight-turn Daisy breaches a hardware ceiling and raises.
 
-    velocity=3.0 with turn_radius=0.05 produces centripetal acceleration far
+    onsky_velocity=3.0 with turn_radius=0.05 produces centripetal acceleration far
     above the Go TCS hardware ceilings (azimuthAccelMax/elevationAccelMax,
     6.0/1.5 deg/s^2, at TCS ``b7bbbf9``), which checkAzEl does NOT validate, so the
     agent must reject it BEFORE the POST (and over the whole trajectory, not just
     the first 100 points). Date-stable fixed ``now``.
     """
     bad = dict(
-        REPRESENTATIVE_PARAMS, velocity=3.0, turn_radius=0.05, start_acceleration=2.0
+        REPRESENTATIVE_PARAMS, onsky_velocity=3.0, turn_radius=0.05, start_acceleration=2.0
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")

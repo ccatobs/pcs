@@ -2793,7 +2793,7 @@ def test_a_constant_el_key_the_chosen_form_does_not_use_is_warned_and_published(
     agent = _make_agent(tcs)
     agent.log = _WarnLog()
     session = _RecordingSession()
-    scan_params = {"az_min": 26.0, "az_max": 154.0, "elevation": 50.0, "velocity": 0.8,
+    scan_params = {"az_min": 26.0, "az_max": 154.0, "elevation": 50.0, "az_velocity": 0.8,
                    "duration": 1300.0, "rising": True, "start_time": 5.0}
 
     ok, _ = _dispatch(tcs, session=session, agent=agent, job="constant_el_scan",

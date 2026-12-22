@@ -1416,9 +1416,12 @@ class ACUAgent:
 
         Parameters:
             scan_params (dict): Constant-elevation scan specification in one
-                of two forms. Both require ``elevation`` (deg) and ``velocity``
-                (azimuth-coordinate deg/s, mount frame, sent to the ACU as-is,
-                NOT cos(el)-scaled) and take ``az_accel`` and ``timestep``.
+                of two forms. Both require ``elevation`` (deg) and exactly one
+                of ``onsky_velocity`` (deg/s on the sky; the planner converts it
+                to the azimuth rate at ``elevation``) and ``az_velocity`` (the
+                mount's azimuth rate, deg/s, sent as given), and take
+                ``az_accel`` (the mount's azimuth acceleration, deg/s^2, with
+                either key) and ``timestep``. ``velocity`` is refused.
                 Field form (no ``az_min`` / ``az_max``), modeled on
                 ``fyst_trajectories.plan_constant_el_scan``: required
                 ``ra_center``, ``dec_center``, ``width``, ``height`` (deg);
@@ -1851,9 +1854,9 @@ class ACUAgent:
 
         Velocity frame: the commanded az velocity is the per-leg speed
         (``az_speed`` when given, else derived by the planner) plus the solved
-        drift ``v_az``, both MOUNT-frame azimuth-coordinate deg/s (same frame as
-        ``constant_el_scan``, NOT the on-sky frame pong/daisy take); ``cos(el)``
-        is implicit in the elevation-fixed az track and NOT re-applied.
+        drift ``v_az``, both MOUNT-frame azimuth-coordinate deg/s (the frame of
+        ``constant_el_scan``'s ``az_velocity``, NOT of ``onsky_velocity``);
+        ``cos(el)`` is implicit in the elevation-fixed az track and NOT re-applied.
 
         **Centred only.** Dispatches the on-axis, full-array case (``footprint="c"``,
         uncommanded boresight rotator). The off-centre single-module case and a
@@ -1903,19 +1906,20 @@ class ACUAgent:
 
         Progress is in ``session.data``, as for :meth:`constant_el_scan`.
 
-        Velocity frame: ``scan_params['velocity']`` is ON-SKY (tangent-plane)
-        deg/s, a DIFFERENT frame from ``constant_el_scan`` / ``source_scan``. The
-        planner maps it to the mount frame via the field geometry; pass the
-        astronomer's on-sky scan speed directly (do NOT pre-scale by cos(el)).
+        Speed frame: ``scan_params['onsky_velocity']`` is the ON-SKY
+        (tangent-plane) speed in deg/s. The planner maps it to the mount frame
+        via the field geometry; pass the astronomer's on-sky scan speed directly
+        (do NOT pre-scale by cos(el)).
 
         Parameters:
             scan_params (dict): Pong specification, modeled on
                 ``fyst_trajectories.plan_pong_scan``. Required: ``ra_center``,
-                ``dec_center``, ``width``, ``height`` (deg); ``velocity``
-                (on-sky deg/s), ``spacing`` (deg), ``num_terms`` (int). Optional:
+                ``dec_center``, ``width``, ``height`` (deg); ``onsky_velocity``
+                (deg/s), ``spacing`` (deg), ``num_terms`` (int). Optional:
                 ``angle`` (deg), ``n_cycles`` (int), ``timestep`` (s), ``module``
                 (a bay name, or several for their mean position, at which the
-                field is scanned; ``footprint`` is refused).
+                field is scanned). ``footprint``, ``velocity`` and
+                ``az_velocity`` are refused.
             scheduled_t0_unix (float): Scheduled start in Unix seconds, or None
                 to start as soon as the dispatch buffer allows. Pong uses
                 start_time literally (no forward search).
@@ -1941,20 +1945,19 @@ class ACUAgent:
 
         Progress is in ``session.data``, as for :meth:`constant_el_scan`.
 
-        Velocity frame: ``scan_params['velocity']`` is ON-SKY (tangent-plane)
-        deg/s, the SAME frame as Pong, DIFFERENT from ``constant_el_scan`` /
-        ``source_scan``. The planner maps it to the mount frame; pass the
-        astronomer's on-sky scan speed directly.
+        Speed frame: ``scan_params['onsky_velocity']`` is the ON-SKY
+        (tangent-plane) speed in deg/s, as for Pong. The planner maps it to the
+        mount frame; pass the astronomer's on-sky scan speed directly.
 
         Parameters:
             scan_params (dict): Daisy specification, modeled on
                 ``fyst_trajectories.plan_daisy_scan``. Required: ``ra``, ``dec``
-                (deg); ``radius`` (deg), ``velocity`` (on-sky deg/s),
+                (deg); ``radius`` (deg), ``onsky_velocity`` (deg/s),
                 ``turn_radius`` (deg), ``avoidance_radius`` (deg), and
                 ``start_acceleration`` (deg/s^2), ``duration`` (s). Optional:
                 ``y_offset`` (deg), ``timestep`` (s), ``module`` (a bay name, or
-                several for their mean position, at which the source is scanned;
-                ``footprint`` is refused).
+                several for their mean position, at which the source is scanned).
+                ``footprint``, ``velocity`` and ``az_velocity`` are refused.
             scheduled_t0_unix (float): Scheduled start in Unix seconds, or None
                 to start as soon as the dispatch buffer allows. Daisy uses
                 start_time literally (no forward search).

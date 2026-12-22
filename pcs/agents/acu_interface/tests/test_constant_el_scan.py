@@ -107,7 +107,7 @@ REPRESENTATIVE_PARAMS = dict(
     width=3.0,
     height=3.0,
     elevation=50.0,
-    velocity=0.5,  # azimuth-coordinate deg/s (mount frame)
+    az_velocity=0.5,  # azimuth-coordinate deg/s (mount frame)
     rising=True,
 )
 
@@ -267,7 +267,7 @@ def test_wrap_alignment_applies_nonzero_shift(site):
     now = FIXED_NOW
     params = dict(
         ra_center=0.0, dec_center=-60.0, width=3.0, height=3.0,
-        elevation=50.0, velocity=0.5, rising=False,
+        elevation=50.0, az_velocity=0.5, rising=False,
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -288,7 +288,7 @@ def test_wrap_alignment_applies_nonzero_shift(site):
 
 
 def test_too_fast_velocity_raises_h3(site):
-    fast = dict(REPRESENTATIVE_PARAMS, velocity=4.0)  # > az speed limit 3.0
+    fast = dict(REPRESENTATIVE_PARAMS, az_velocity=4.0)  # > az speed limit 3.0
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with pytest.raises(TrajectoryValidationError, match="velocity"):
@@ -469,11 +469,11 @@ def test_dispatch_delay_prompt_field_passes(site):
     assert 0.0 < delay <= 1800.0
 
 
-def test_velocity_passed_through_mount_frame_not_cos_el(site):
-    """The commanded az velocity is the scan velocity, not cos(el)-scaled.
+def test_az_velocity_passed_through_mount_frame_not_cos_el(site):
+    """The commanded az velocity is the scan's az_velocity, not cos(el)-scaled.
 
     At el=50 deg, cos(el)~0.64. A cos(el)-scaled value would read ~0.32 deg/s;
-    the mount-frame pass-through must read ~0.50 (the requested velocity).
+    the mount-frame pass-through must read ~0.50 (the requested az_velocity).
     """
     now = FIXED_NOW
     with warnings.catch_warnings():
@@ -487,7 +487,7 @@ def test_velocity_passed_through_mount_frame_not_cos_el(site):
             max_dispatch_delay_sec=float("inf"),
         )
     vaz = np.array([abs(p[3]) for p in result["payload"]["points"]])
-    assert vaz.max() == pytest.approx(REPRESENTATIVE_PARAMS["velocity"], abs=1e-6)
+    assert vaz.max() == pytest.approx(REPRESENTATIVE_PARAMS["az_velocity"], abs=1e-6)
 
 
 def test_goal_elevation_out_of_range_raises(site):
@@ -600,7 +600,7 @@ def test_duration_in_the_field_form_is_not_forwarded_and_is_named(site, planner_
 #: The COSMOS_CE:CIB unit of the OpsDB seed (ccatobs/data-center): 5 deg of RA, on the sky at its Dec, by 4.167 deg.
 COSMOS_CE_PARAMS = dict(
     ra_center=150.125, dec_center=2.1665, width=5.0 * math.cos(math.radians(2.1665)),
-    height=4.167, elevation=43.0, rising=True, velocity=1.0, az_accel=1.0,
+    height=4.167, elevation=43.0, rising=True, az_velocity=1.0, az_accel=1.0,
 )
 
 #: A dispatch with the COSMOS_CE field rising through el 43 about 2 min later.

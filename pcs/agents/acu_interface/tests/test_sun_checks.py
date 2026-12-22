@@ -237,7 +237,7 @@ _BUILDER_CASES = {
     "constant_el": (
         build_constant_el_payload,
         dict(ra_center=80.0, dec_center=-40.0, width=3.0, height=3.0, elevation=50.0,
-             velocity=0.5, rising=True),
+             az_velocity=0.5, rising=True),
         Time("2026-06-15T13:00:00", scale="utc"),
         None,
     ),
@@ -249,14 +249,14 @@ _BUILDER_CASES = {
     ),
     "pong": (
         build_pong_payload,
-        dict(ra_center=80.0, dec_center=-40.0, width=2.0, height=2.0, velocity=0.5,
+        dict(ra_center=80.0, dec_center=-40.0, width=2.0, height=2.0, onsky_velocity=0.5,
              spacing=0.1, num_terms=4),
         Time("2026-06-15T13:00:00", scale="utc"),
         600.0,
     ),
     "daisy": (
         build_daisy_payload,
-        dict(ra=80.0, dec=-40.0, radius=0.5, velocity=0.3, turn_radius=0.2,
+        dict(ra=80.0, dec=-40.0, radius=0.5, onsky_velocity=0.3, turn_radius=0.2,
              avoidance_radius=0.0, start_acceleration=0.5, duration=120.0),
         Time("2026-06-15T13:00:00", scale="utc"),
         600.0,
@@ -379,7 +379,7 @@ def test_a_pong_aimed_at_the_sun_is_refused_by_the_site_zone():
     epoch = Time("2026-06-15T16:30:00", scale="utc")
     sun = get_sun(epoch)
     params = dict(ra_center=float(sun.ra.deg), dec_center=float(sun.dec.deg), width=2.0,
-                  height=2.0, velocity=0.5, spacing=0.1, num_terms=4)
+                  height=2.0, onsky_velocity=0.5, spacing=0.1, num_terms=4)
     kwargs = dict(scan_params=params, current_az=200.0, current_el=60.0,
                   sun_safe=lambda az_deg, el_deg, time: True, now_unix=float(epoch.unix))
     with warnings.catch_warnings():

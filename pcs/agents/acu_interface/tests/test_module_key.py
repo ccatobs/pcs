@@ -53,24 +53,24 @@ FIELD_EPOCH = Time("2026-06-15T13:00:00", scale="utc")
 #: The field form's representative rising scan (``test_constant_el_scan.py``).
 CE_FIELD_PARAMS = dict(
     ra_center=80.0, dec_center=-40.0, width=3.0, height=3.0,
-    elevation=50.0, velocity=0.5, rising=True,
+    elevation=50.0, az_velocity=0.5, rising=True,
 )
 
 #: The window form's survey row (``test_constant_el_window_scan.py``).
 CE_WINDOW_PARAMS = dict(
-    az_min=26.0, az_max=154.0, elevation=50.0, velocity=0.8, duration=1300.0,
+    az_min=26.0, az_max=154.0, elevation=50.0, az_velocity=0.8, duration=1300.0,
     az_accel=0.8, timestep=0.2,
 )
 
 #: The representative pong (``test_pong_scan.py``).
 PONG_PARAMS = dict(
     ra_center=80.0, dec_center=-40.0, width=2.0, height=2.0,
-    velocity=0.5, spacing=0.1, num_terms=4,
+    onsky_velocity=0.5, spacing=0.1, num_terms=4,
 )
 
 #: The representative daisy (``test_daisy_scan.py``).
 DAISY_PARAMS = dict(
-    ra=80.0, dec=-40.0, radius=0.5, velocity=0.3, turn_radius=0.2,
+    ra=80.0, dec=-40.0, radius=0.5, onsky_velocity=0.3, turn_radius=0.2,
     avoidance_radius=0.0, start_acceleration=0.5, duration=120.0,
 )
 
@@ -109,7 +109,8 @@ RING_BAYS = ["IM3", "IM6"]
 PROJECTION_TOL_DEG = 1e-9
 
 #: Spread (deg) the boresight elevation of a constant-elevation scan may show
-#: under a bay: the builder's velocity escalation relies on a fixed elevation.
+#: under a bay: the scan holds one elevation, and its builder checks no elevation
+#: acceleration of its own.
 CONSTANT_EL_TOL_DEG = 1e-9
 
 #: Shift (deg) of the slew target's elevation that a ring bay off the
@@ -412,7 +413,7 @@ def _sun_row(lift, *, from_sun=-SUN_WINDOW_HALF_WIDTH):
         az_min=sun_az + from_sun,
         az_max=sun_az + from_sun + 2.0 * SUN_WINDOW_HALF_WIDTH,
         elevation=sun_el + lift,
-        velocity=1.0,
+        az_velocity=1.0,
         duration=2.0 * SUN_WINDOW_HALF_WIDTH,
         az_accel=1.0,
     )
@@ -432,7 +433,7 @@ def _plan_sun_row(row, site):
     """The boresight's trajectory under the bay and the bay's own, as the planner gives them."""
     kwargs = dict(
         az_window=(row["az_min"], row["az_max"]), elevation=row["elevation"],
-        velocity=row["velocity"], duration=row["duration"], site=site,
+        az_velocity=row["az_velocity"], duration=row["duration"], site=site,
         start_time=Time(SUN_EPOCH.unix + SCAN_DISPATCH_BUFFER_SEC, format="unix"),
         az_accel=row["az_accel"],
     )

@@ -10,6 +10,6 @@ agents = {
     'PfeifferAgent': {'module': 'pcs.agents.pfeiffer_singlegauge.agent', 'entry_point': 'main'},
     'Adam_Agent':{'module': 'pcs.agents.adam.agent', 'entry_point': 'main'},
     'OpsDBRegistrationAgent': {'module': 'pcs.agents.opsdb_registration.agent', 'entry_point': 'main'},
-    # 'Scheduler_Loop_Agent': {'module': 'pcs.agents.scheduler_loop.agent', 'entry_point': 'main'},
+    'Scheduler_Loop_Agent': {'module': 'pcs.agents.scheduler_loop.agent', 'entry_point': 'main'},
 
 }

@@ -30,7 +30,8 @@ dependencies = [
     "sqlalchemy>=1.4",
     "twisted",
     "requests",
-    "pyserial"
+    "pyserial",
+    "xxhash",
 ]
 
 [project.entry-points."ocs.plugins"]

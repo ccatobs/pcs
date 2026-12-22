@@ -1,11 +1,12 @@
 # OpsDB data registration agent
 
 import argparse
-# import hashlib
 import os
 import time
 import queue
 from pathlib import Path
+
+import xxhash
 
 from ocs import ocs_agent, site_config
 import fystplan.lib.interact_opsdb as db
@@ -60,14 +61,19 @@ class OpsDBRegistrationAgent():
 
         # define book title that this function will look for
         book_title = "level0_" + sess_id + ".h5"
-        print(f"Looking for book {book_title} in {self.book_path}")
+        print(f"Looking for book {book_title} in {self.book_path} ...")
+
+        # define book verfication file name that this function will look for
+        book_verification_file_passed = "level0_" + sess_id + "_h5_passed.txt"
+        book_verification_file_failed = "level0_" + sess_id + "_h5_failed.txt"
+        # print(f"Looking for verification file {book_verification_file} in {self.book_path}")
 
         # define directory to check for book
         directory = Path(self.book_path)
 
         # check book_path until book exists
         # added timeout condition to avoid infinite loop if problem with bookbinder agent
-        timeout = 30 #seconds
+        timeout = 3600 #seconds
         start_time = time.time() #get start time of loop
         while True:
 
@@ -88,7 +94,27 @@ class OpsDBRegistrationAgent():
             else:
                 time.sleep(1)
 
-        return True, "Book found."
+        timeout = 3600 #seconds
+        start_time = time.time() #get start time of loop
+
+        # check for verification file
+        while True:
+            verification_passed = list(directory.glob(book_verification_file_passed))
+            verification_failed = list(directory.glob(book_verification_file_failed))
+
+            if verification_passed:
+                print(f"Found verification file: {verification_passed[0]}")
+                return True, "Book found and verified."
+            elif verification_failed:
+                print(f"Found verification file: {verification_failed[0]}")
+                return False, "Book found but verification failed."
+            else:
+                current_time = time.time()
+                if current_time - start_time > timeout:
+                    return False, f"Timeout: Verification file not found for book {book_title} after {timeout} seconds."
+                time.sleep(1) # wait for 1 second before checking again
+
+        return True, "Book and verification file found."
 
     @ocs_agent.param('date', default='', type=str)
     @ocs_agent.param('sess_id', default='', type=str)
@@ -184,15 +210,13 @@ class OpsDBRegistrationAgent():
         path = str(Path(file).parent)
         file_type = Path(file).suffix.lstrip(".")
         size = Path(file).stat().st_size
-        checksum = '' # placeholder
-        response, config_id = self.get_instrument_module_config_id(session, {'obs_unit_name': self.obs_unit_name})
 
-        # compute MD5 checksum
-        # md5 = hashlib.md5()
-        # with open(file, "rb") as f:
-        #     for chunk in iter(lambda: f.read(65536), b""):
-        #         md5.update(chunk)
-        # checksum = md5.hexdigest()
+        # compute xxHash64 checksum (matches xxh64sum used by data-transfer downstream)
+        digest = xxhash.xxh64()
+        with open(file, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        checksum = digest.hexdigest()
 
         success, config_id = self.get_instrument_module_config_id(session, {'obs_unit_name': self.obs_unit_name})
         if not success:
@@ -298,6 +322,11 @@ class OpsDBRegistrationAgent():
                 json=bulk_data,
                 timeout=self.api_client.timeout,
             )
+            if response.status_code == 409:
+                # Files already registered (duplicate guard). Per OpsDB docs,
+                # treat as success on retry rather than a fatal error.
+                self.log.warn(f"Files already registered (409): {response.json().get('detail', '')}")
+                return True, "Files already registered with OpsDB (duplicate)."
             response.raise_for_status()
         except Exception as e:
             detail = ""
